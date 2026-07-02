@@ -42,10 +42,10 @@ bevy_derive = { path = "../bevy_derive", version = "0.20.0-dev" }
 bevy_image = { path = "../bevy_image", version = "0.20.0-dev", features = [
   "svg",
 ] }
-smol_str = { version = "0.2", default-features = false }
+smol_str = { version = "0.3", default-features = false }
 
 # other
-accesskit = "0.25"
+accesskit = { git = "https://github.com/ItsDoot/accesskit", rev = "7a000e2" }
 
 [dev-dependencies]
 bevy_clipboard = { path = "../bevy_clipboard", version = "0.20.0-dev", default-features = false }
