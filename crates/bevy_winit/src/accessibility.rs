@@ -1,6 +1,6 @@
 //! Helpers for mapping window entities to accessibility types
 
-use accesskit_adapter::Adapter;
+use accesskit_xplat::Adapter;
 use alloc::{collections::VecDeque, sync::Arc};
 use bevy_input_focus::InputFocus;
 use core::cell::RefCell;
@@ -9,7 +9,7 @@ use winit::raw_window_handle::HasWindowHandle;
 
 use accesskit::{
     ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler, Node, NodeId, Role, Tree,
-    TreeUpdate,
+    TreeId, TreeUpdate,
 };
 use bevy_a11y::{
     AccessibilityNode, AccessibilityRequested, AccessibilitySystems,
@@ -89,6 +89,7 @@ impl AccessKitState {
         TreeUpdate {
             nodes: vec![(accesskit_window_id, root)],
             tree: Some(tree),
+            tree_id: TreeId::ROOT,
             focus: accesskit_window_id,
         }
     }
@@ -147,7 +148,7 @@ pub(crate) fn prepare_accessibility_for_window(
     let deactivation_handler = WinitDeactivationHandler;
 
     let adapter = Adapter::with_split_handlers(
-        &winit_window.window_handle().unwrap().as_raw(),
+        winit_window.window_handle().unwrap().as_raw(),
         activation_handler,
         action_handler,
         deactivation_handler,
@@ -266,6 +267,7 @@ fn update_adapter(
     TreeUpdate {
         nodes: to_update,
         tree: None,
+        tree_id: TreeId::ROOT,
         focus: NodeId(focus.get().unwrap_or(primary_window_id).to_bits()),
     }
 }

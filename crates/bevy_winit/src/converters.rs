@@ -8,7 +8,9 @@ use bevy_input::{
 };
 use bevy_math::CompassOctant;
 use bevy_window::SystemCursorIcon;
-use bevy_window::{EnabledButtons, WindowLevel, WindowTheme};
+use bevy_window::{
+    EnabledButtons, PopupAnchor, PopupGravity, PopupPositioner, WindowLevel, WindowTheme,
+};
 use winit::keyboard::{Key, NamedKey, NativeKey};
 
 #[cfg(target_os = "ios")]
@@ -90,12 +92,12 @@ pub fn convert_physical_native_key_code(
     native_key_code: winit::keyboard::NativeKeyCode,
 ) -> NativeKeyCode {
     match native_key_code {
-        winit::keyboard::NativeKeyCode::Unidentified => NativeKeyCode::Unidentified,
         winit::keyboard::NativeKeyCode::Android(scan_code) => NativeKeyCode::Android(scan_code),
         winit::keyboard::NativeKeyCode::MacOS(scan_code) => NativeKeyCode::MacOS(scan_code),
         winit::keyboard::NativeKeyCode::Windows(scan_code) => NativeKeyCode::Windows(scan_code),
         winit::keyboard::NativeKeyCode::Xkb(key_code) => NativeKeyCode::Xkb(key_code),
         winit::keyboard::NativeKeyCode::Ohos(scan_code) => NativeKeyCode::Ohos(scan_code),
+        _ => NativeKeyCode::Unidentified,
     }
 }
 /// Converts a [`winit::keyboard::PhysicalKey`] to a Bevy [`KeyCode`]
@@ -643,13 +645,13 @@ pub fn convert_logical_key(logical_key_code: &Key) -> bevy_input::keyboard::Key 
 ///Converts a [`winit::keyboard::NativeKey`] to a Bevy [`NativeKey`](bevy_input::keyboard::NativeKey)
 pub fn convert_native_key(native_key: &NativeKey) -> bevy_input::keyboard::NativeKey {
     match native_key {
-        NativeKey::Unidentified => bevy_input::keyboard::NativeKey::Unidentified,
         NativeKey::Android(v) => bevy_input::keyboard::NativeKey::Android(*v),
         NativeKey::MacOS(v) => bevy_input::keyboard::NativeKey::MacOS(*v),
         NativeKey::Windows(v) => bevy_input::keyboard::NativeKey::Windows(*v),
         NativeKey::Xkb(v) => bevy_input::keyboard::NativeKey::Xkb(*v),
         NativeKey::Web(v) => bevy_input::keyboard::NativeKey::Web(v.clone()),
         NativeKey::Ohos(v) => bevy_input::keyboard::NativeKey::Ohos(*v),
+        _ => bevy_input::keyboard::NativeKey::Unidentified,
     }
 }
 
@@ -699,6 +701,58 @@ pub fn convert_window_level(window_level: WindowLevel) -> winit::window::WindowL
         WindowLevel::AlwaysOnBottom => winit::window::WindowLevel::AlwaysOnBottom,
         WindowLevel::Normal => winit::window::WindowLevel::Normal,
         WindowLevel::AlwaysOnTop => winit::window::WindowLevel::AlwaysOnTop,
+    }
+}
+
+/// Converts a Bevy [`PopupPositioner`] to a [`winit::window::WindowPositioner`].
+pub fn convert_popup_positioner(positioner: &PopupPositioner) -> winit::window::WindowPositioner {
+    use winit::dpi::{LogicalPosition, LogicalSize, Position, Size};
+
+    let rect = positioner.anchor_rect;
+    winit::window::WindowPositioner::new(
+        convert_popup_anchor(positioner.anchor),
+        (
+            Position::Logical(LogicalPosition::new(rect.min.x as f64, rect.min.y as f64)),
+            Size::Logical(LogicalSize::new(rect.width() as f64, rect.height() as f64)),
+        ),
+        Position::Logical(LogicalPosition::new(
+            positioner.offset.x as f64,
+            positioner.offset.y as f64,
+        )),
+        convert_popup_gravity(positioner.gravity),
+        winit::window::WindowConstraintAdjustment::from_bits_retain(
+            positioner.constraint_adjustment.bits(),
+        ),
+    )
+}
+
+/// Converts a Bevy [`PopupAnchor`] to a [`winit::window::WindowAnchor`].
+pub fn convert_popup_anchor(anchor: PopupAnchor) -> winit::window::WindowAnchor {
+    match anchor {
+        PopupAnchor::Center => winit::window::WindowAnchor::Center,
+        PopupAnchor::Top => winit::window::WindowAnchor::Top,
+        PopupAnchor::Bottom => winit::window::WindowAnchor::Bottom,
+        PopupAnchor::Left => winit::window::WindowAnchor::Left,
+        PopupAnchor::Right => winit::window::WindowAnchor::Right,
+        PopupAnchor::TopLeft => winit::window::WindowAnchor::TopLeft,
+        PopupAnchor::BottomLeft => winit::window::WindowAnchor::BottomLeft,
+        PopupAnchor::TopRight => winit::window::WindowAnchor::TopRight,
+        PopupAnchor::BottomRight => winit::window::WindowAnchor::BottomRight,
+    }
+}
+
+/// Converts a Bevy [`PopupGravity`] to a [`winit::window::WindowGravity`].
+pub fn convert_popup_gravity(gravity: PopupGravity) -> winit::window::WindowGravity {
+    match gravity {
+        PopupGravity::Center => winit::window::WindowGravity::Center,
+        PopupGravity::Top => winit::window::WindowGravity::Top,
+        PopupGravity::Bottom => winit::window::WindowGravity::Bottom,
+        PopupGravity::Left => winit::window::WindowGravity::Left,
+        PopupGravity::Right => winit::window::WindowGravity::Right,
+        PopupGravity::TopLeft => winit::window::WindowGravity::TopLeft,
+        PopupGravity::BottomLeft => winit::window::WindowGravity::BottomLeft,
+        PopupGravity::TopRight => winit::window::WindowGravity::TopRight,
+        PopupGravity::BottomRight => winit::window::WindowGravity::BottomRight,
     }
 }
 

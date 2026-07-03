@@ -1,5 +1,5 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![doc(
     html_logo_url = "https://bevy.org/assets/icon.png",
     html_favicon_url = "https://bevy.org/assets/icon.png"
@@ -16,7 +16,6 @@ extern crate alloc;
 
 use bevy_derive::Deref;
 use bevy_reflect::Reflect;
-use bevy_window::{ExitSystems, RawHandleWrapperHolder, WindowEvent};
 use core::cell::RefCell;
 use std::sync::mpsc::channel;
 use winit::{event_loop::EventLoop, window::WindowId};
@@ -24,8 +23,14 @@ use winit::{event_loop::EventLoop, window::WindowId};
 use bevy_a11y::AccessibilityRequested;
 use bevy_app::{App, Last, OnAppExitSystems, Plugin};
 use bevy_ecs::prelude::*;
-use bevy_window::{CursorOptions, DisplayHandleResource, Window, WindowCreated};
-use system::{changed_cursor_options, changed_windows, check_keyboard_focus_lost, despawn_windows};
+use bevy_window::{
+    CursorOptions, DisplayHandleResource, ExitSystems, PopupOf, PopupPositioner,
+    RawHandleWrapperHolder, Window, WindowCreated, WindowEvent,
+};
+use system::{
+    changed_cursor_options, changed_popup_positioners, changed_windows, check_keyboard_focus_lost,
+    despawn_windows,
+};
 pub use system::{create_monitors, create_windows};
 pub use winit::event_loop::EventLoopProxy;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -137,6 +142,7 @@ impl Plugin for WinitPlugin {
             .expect("Failed to build event loop");
 
         let event_loop_proxy = event_loop.create_proxy();
+        let window_added_proxy = event_loop_proxy.clone();
 
         let (user_events_tx, user_events_rx) = channel::<WinitUserEvent>();
 
@@ -165,6 +171,7 @@ impl Plugin for WinitPlugin {
                 Last,
                 (
                     changed_windows,
+                    changed_popup_positioners,
                     changed_cursor_options,
                     despawn_windows.after(ExitSystems).after(OnAppExitSystems),
                     check_keyboard_focus_lost,
@@ -180,6 +187,8 @@ impl Plugin for WinitPlugin {
 
         app.add_observer(move |_window: On<Add<Window>>| -> Result {
             user_events_tx.send(WinitUserEvent::WindowAdded)?;
+            // The event is only read when the event loop wakes up.
+            window_added_proxy.wake_up();
             Ok(())
         });
     }
@@ -263,8 +272,8 @@ pub type CreateWindowParams<'w, 's> = (
             &'static mut Window,
             &'static CursorOptions,
             Option<&'static RawHandleWrapperHolder>,
+            Option<(&'static PopupOf, &'static PopupPositioner)>,
         ),
-        Added<Window>,
     >,
     MessageWriter<'w, WindowCreated>,
     ResMut<'w, WinitActionRequestHandlers>,

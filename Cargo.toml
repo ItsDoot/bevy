@@ -830,7 +830,7 @@ argh = "0.1.12"
 thiserror = "2.0"
 event-listener = "5.3.0"
 anyhow = "1"
-accesskit = { git = "https://github.com/ItsDoot/accesskit", rev = "7a000e2" }
+accesskit = "0.24"
 nonmax = "0.5"
 gltf = "1.4"
 indexmap = "2"
@@ -4482,6 +4482,17 @@ doc-scrape-examples = true
 [package.metadata.example.multiple_windows]
 name = "Multiple Windows"
 description = "Demonstrates creating multiple windows, and rendering to them"
+category = "Window"
+wasm = false
+
+[[example]]
+name = "popup"
+path = "examples/window/popup.rs"
+doc-scrape-examples = true
+
+[package.metadata.example.popup]
+name = "Popup"
+description = "Demonstrates opening popup windows, such as context menus, anchored to a parent window"
 category = "Window"
 wasm = false
 

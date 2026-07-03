@@ -37,8 +37,8 @@ use winit::{
 };
 
 use bevy_window::{
-    AppLifecycle, CursorEntered, CursorLeft, FileDragAndDrop, Ime, RawCursorMoved, RequestRedraw,
-    Window, WindowBackendScaleFactorChanged, WindowCloseRequested, WindowDestroyed,
+    AppLifecycle, CursorEntered, CursorLeft, Ime, RawCursorMoved, RequestRedraw, Window,
+    WindowBackendScaleFactorChanged, WindowCloseRequested, WindowDestroyed,
     WindowEvent as BevyWindowEvent, WindowFocused, WindowMoved, WindowOccluded, WindowResized,
     WindowScaleFactorChanged, WindowThemeChanged,
 };
@@ -210,6 +210,14 @@ impl ApplicationHandler for WinitAppRunnerState {
         // when actually resuming the app
         self.lifecycle = AppLifecycle::WillResume;
 
+        // Populate `WinitMonitors` first, so the initial window(s) can resolve a `MonitorSelection`.
+        let mut create_monitor = SystemState::<CreateMonitorParams>::from_world(self.world_mut());
+        create_monitors(
+            event_loop,
+            create_monitor.get_mut(self.world_mut()).unwrap(),
+        );
+        create_monitor.apply(self.world_mut());
+
         // Create the initial window(s) if needed
         create_windows(
             event_loop,
@@ -223,12 +231,13 @@ impl ApplicationHandler for WinitAppRunnerState {
     fn destroy_surfaces(&mut self, _event_loop: &dyn ActiveEventLoop) {}
 
     fn proxy_wake_up(&mut self, event_loop: &dyn ActiveEventLoop) {
+        // A wake up through `EventLoopProxyWrapper` from outside Bevy has no
+        // event in `user_events`, and must still run an update.
+        self.user_event_received = true;
+        self.redraw_requested = true;
         for event in self.user_events.try_iter() {
-            self.user_event_received = true;
             match event {
-                WinitUserEvent::WakeUp => {
-                    self.redraw_requested = true;
-                }
+                WinitUserEvent::WakeUp => {}
                 WinitUserEvent::WindowAdded => {
                     create_windows(
                         event_loop,
@@ -367,7 +376,7 @@ impl ApplicationHandler for WinitAppRunnerState {
                             todo!()
                         }
                         event::ButtonSource::TabletTool { kind, button, data } => todo!(),
-                        event::ButtonSource::Unknown(_) => todo!(),
+                        _ => todo!(),
                     },
                     WindowEvent::PinchGesture { delta, .. } => {
                         self.bevy_window_events.send(PinchGesture(delta as f32));
@@ -405,6 +414,7 @@ impl ApplicationHandler for WinitAppRunnerState {
                                     phase,
                                 });
                             }
+                            _ => todo!(),
                         }
                     }
                     WindowEvent::Focused(focused) => {
@@ -416,22 +426,23 @@ impl ApplicationHandler for WinitAppRunnerState {
                         self.bevy_window_events
                             .send(WindowOccluded { window, occluded });
                     }
-                    WindowEvent::DragDropped { paths, .. } => {
-                        for path_buf in paths {
-                            self.bevy_window_events
-                                .send(FileDragAndDrop::DroppedFile { window, path_buf });
-                        }
-                    }
-                    WindowEvent::DragEntered { paths, .. } => {
-                        for path_buf in paths {
-                            self.bevy_window_events
-                                .send(FileDragAndDrop::HoveredFile { window, path_buf });
-                        }
-                    }
-                    WindowEvent::DragLeft { .. } => {
-                        self.bevy_window_events
-                            .send(FileDragAndDrop::HoveredFileCanceled { window });
-                    }
+                    // TODO: port to winit's data transfer drag-and-drop API.
+                    // WindowEvent::DragDropped { paths, .. } => {
+                    //     for path_buf in paths {
+                    //         self.bevy_window_events
+                    //             .send(FileDragAndDrop::DroppedFile { window, path_buf });
+                    //     }
+                    // }
+                    // WindowEvent::DragEntered { paths, .. } => {
+                    //     for path_buf in paths {
+                    //         self.bevy_window_events
+                    //             .send(FileDragAndDrop::HoveredFile { window, path_buf });
+                    //     }
+                    // }
+                    // WindowEvent::DragLeft { .. } => {
+                    //     self.bevy_window_events
+                    //         .send(FileDragAndDrop::HoveredFileCanceled { window });
+                    // }
                     WindowEvent::Moved(position) => {
                         let position = ivec2(position.x, position.y);
                         win.position.set(position);
@@ -673,6 +684,7 @@ impl WinitAppRunnerState {
             // This is a temporary solution, full solution is mentioned here: https://github.com/bevyengine/bevy/issues/1343#issuecomment-770091684
             if !self.ran_update_since_last_redraw || all_invisible {
                 self.run_app_update();
+                self.create_deferred_popups(event_loop);
                 #[cfg(feature = "custom_cursor")]
                 self.update_cursors(event_loop);
                 #[cfg(not(feature = "custom_cursor"))]
@@ -821,6 +833,25 @@ impl WinitAppRunnerState {
         };
 
         handle_event && self.lifecycle.is_active()
+    }
+
+    /// Creates the popups that `create_windows` deferred until closed popups were dropped, which
+    /// `despawn_windows` does during the update.
+    fn create_deferred_popups(&mut self, event_loop: &dyn ActiveEventLoop) {
+        if WINIT_WINDOWS.with_borrow(|winit_windows| winit_windows.deferred_popups.is_empty()) {
+            return;
+        }
+        create_windows(
+            event_loop,
+            self.create_windows_state
+                .get_mut(self.app.world_mut())
+                .unwrap(),
+        );
+        self.create_windows_state.apply(self.app.world_mut());
+        // Popups closed during this update are dropped during the next one.
+        if WINIT_WINDOWS.with_borrow(|winit_windows| !winit_windows.deferred_popups.is_empty()) {
+            self.redraw_requested = true;
+        }
     }
 
     fn run_app_update(&mut self) {

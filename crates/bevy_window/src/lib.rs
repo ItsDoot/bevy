@@ -21,6 +21,7 @@ mod cursor;
 mod display_target;
 mod event;
 mod monitor;
+mod popup;
 mod raw_handle;
 mod system;
 mod window;
@@ -31,6 +32,7 @@ pub use cursor::*;
 pub use display_target::*;
 pub use event::*;
 pub use monitor::*;
+pub use popup::*;
 pub use system::*;
 pub use window::*;
 
@@ -42,8 +44,8 @@ pub use DisplayHandleResource;
 pub mod prelude {
     #[doc(hidden)]
     pub use crate::{
-        CursorEntered, CursorLeft, CursorMoved, FileDragAndDrop, Ime, MonitorSelection,
-        VideoModeSelection, Window, WindowMoved, WindowPlugin, WindowPosition,
+        CursorEntered, CursorLeft, CursorMoved, FileDragAndDrop, Ime, MonitorSelection, PopupOf,
+        PopupPositioner, VideoModeSelection, Window, WindowMoved, WindowPlugin, WindowPosition,
         WindowResizeConstraints,
     };
 }
