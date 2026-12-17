@@ -14,8 +14,8 @@ trace = []
 wayland = ["winit/wayland", "winit/wayland-csd-adwaita"]
 x11 = ["winit/x11"]
 accesskit_unix = [
-  "accesskit_winit/accesskit_unix",
-  "accesskit_winit/async-io",
+  "accesskit_xplat/accesskit_unix",
+  "accesskit_xplat/async-io",
   "bevy_tasks/async-io",
 ]
 
@@ -65,12 +65,10 @@ bytemuck = { version = "1.5", optional = true }
 
 # other
 # feature rwh_06 refers to window_raw_handle@v0.6
-winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
-accesskit_winit = { version = "0.34", default-features = false, features = [
-  "rwh_06",
-] }
+winit = { git = "https://github.com/ItsDoot/winit", rev = "ebffc789", default-features = false }
 approx = { version = "0.5", default-features = false }
 accesskit = "0.25"
+accesskit_xplat = "0.2"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 zbus = { version = "6.2", default-features = false, features = [

@@ -2,31 +2,32 @@ use std::collections::HashMap;
 
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
-    change_detection::DetectChangesMut,
+    change_detection::{DetectChanges, DetectChangesMut},
     entity::Entity,
     lifecycle::RemovedComponents,
     message::MessageWriter,
     prelude::{Changed, Commands, Component},
-    system::{Local, NonSendMarker, Query, SystemParamItem},
+    system::{NonSendMarker, Query, SystemParamItem},
 };
 use bevy_input::keyboard::{Key, KeyCode, KeyboardFocusLost, KeyboardInput};
 use bevy_window::{
-    ClosingWindow, CursorOptions, HasWindows, Monitor, OnMonitor, PrimaryMonitor, RawHandleWrapper,
-    VideoMode, Window, WindowClosed, WindowClosing, WindowCreated, WindowEvent, WindowFocused,
-    WindowMode, WindowScaleFactorChanged, WindowWrapper,
+    ClosingWindow, CursorOptions, HasWindows, Monitor, OnMonitor, PopupOf, PopupPositioner,
+    PrimaryMonitor, RawHandleWrapper, VideoMode, Window, WindowClosed, WindowClosing,
+    WindowCreated, WindowEvent, WindowFocused, WindowMode, WindowScaleFactorChanged,
 };
 use tracing::{error, info, warn};
 
 use winit::{
     dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize},
     event_loop::ActiveEventLoop,
+    monitor::Fullscreen,
 };
 
 use crate::{
     accessibility::ACCESS_KIT_ADAPTERS,
     converters::{
-        convert_enabled_buttons, convert_resize_direction, convert_window_level,
-        convert_window_theme, convert_winit_theme,
+        convert_enabled_buttons, convert_popup_positioner, convert_resize_direction,
+        convert_window_level, convert_window_theme, convert_winit_theme,
     },
     resolve_exclusive_fullscreen, select_monitor,
     state::react_to_resize,
@@ -34,7 +35,11 @@ use crate::{
     CreateMonitorParams, CreateWindowParams, WINIT_WINDOWS,
 };
 use bevy_app::AppExit;
-use bevy_ecs::{prelude::MessageReader, query::With, system::Res};
+use bevy_ecs::{
+    prelude::MessageReader,
+    query::{Has, With},
+    system::Res,
+};
 use bevy_math::{IVec2, UVec2};
 #[cfg(target_os = "ios")]
 use winit::platform::ios::WindowExtIOS;
@@ -46,8 +51,16 @@ use winit::platform::web::WindowExtWebSys;
 ///
 /// If any of these entities are missing required components, those will be added with their
 /// default values.
+///
+/// Popups ([`PopupOf`]) are created after their parent window. A popup that can't be created
+/// (unsupported platform, dismissed by the compositor, or a parent without a window) is
+/// despawned.
+///
+/// While a closed popup has yet to be dropped (see [`despawn_windows`]), new popups are deferred
+/// instead: its surface still exists, and Wayland only allows a new popup on the topmost popup.
+/// The runner creates them once it is gone.
 pub fn create_windows(
-    event_loop: &ActiveEventLoop,
+    event_loop: &dyn ActiveEventLoop,
     (
         mut commands,
         mut created_windows,
@@ -59,14 +72,64 @@ pub fn create_windows(
 ) {
     WINIT_WINDOWS.with_borrow_mut(|winit_windows| {
         ACCESS_KIT_ADAPTERS.with_borrow_mut(|adapters| {
-            for (entity, mut window, cursor_options, handle_holder) in &mut created_windows {
-                if winit_windows.get_window(entity).is_some() {
+            let deferred = core::mem::take(&mut winit_windows.deferred_popups);
+            let defer_popups = winit_windows.has_closed_popups();
+            let new: Vec<Entity> = created_windows
+                .iter_mut()
+                .filter(|(entity, window, ..)| window.is_added() || deferred.contains(entity))
+                .map(|(entity, ..)| entity)
+                .filter(|&entity| winit_windows.get_window(entity).is_none())
+                .collect();
+
+            // Create parents before their popups: order the new windows by how many of their
+            // popup ancestors are also new.
+            let mut new_windows: Vec<(usize, Entity)> = new
+                .iter()
+                .map(|&entity| {
+                    let mut depth = 0;
+                    let mut current = entity;
+                    // Bounded in case of a `PopupOf` cycle.
+                    while depth <= new.len()
+                        && new.contains(&current)
+                        && let Ok((.., Some((popup_of, _)))) = created_windows.get(current)
+                    {
+                        depth += 1;
+                        current = popup_of.parent();
+                    }
+                    (depth, entity)
+                })
+                .collect();
+            new_windows.sort_by_key(|&(depth, _)| depth);
+
+            for (_, entity) in new_windows {
+                let Ok((entity, mut window, cursor_options, handle_holder, popup)) =
+                    created_windows.get_mut(entity)
+                else {
+                    continue;
+                };
+
+                let popup = popup.map(|(popup_of, positioner)| (popup_of.parent(), positioner));
+                // Checked first, since a deferred parent has no window yet.
+                if popup.is_some() && defer_popups {
+                    winit_windows.deferred_popups.push(entity);
+                    continue;
+                }
+                if let Some((parent, _)) = popup
+                    && winit_windows.get_window(parent).is_none()
+                {
+                    error!(
+                        "Could not create popup window {entity}, despawning it: \
+                        its parent {parent} has no window"
+                    );
+                    // The popup may already be queued for despawning together with a parent
+                    // whose creation failed.
+                    commands.entity(entity).try_despawn();
                     continue;
                 }
 
                 info!("Creating new window {} ({})", window.title.as_str(), entity);
 
-                let winit_window = winit_windows.create_window(
+                let winit_window = match winit_windows.create_window(
                     event_loop,
                     entity,
                     &window,
@@ -75,7 +138,16 @@ pub fn create_windows(
                     &mut handlers,
                     &accessibility_requested,
                     &monitors,
-                );
+                    popup,
+                ) {
+                    Ok(winit_window) => winit_window,
+                    Err(err) if popup.is_some() => {
+                        error!("Could not create popup window {entity}, despawning it: {err}");
+                        commands.entity(entity).despawn();
+                        continue;
+                    }
+                    Err(err) => panic!("Could not create window {entity}: {err}"),
+                };
 
                 if let Some(theme) = winit_window.theme() {
                     window.window_theme = Some(convert_winit_theme(theme));
@@ -179,7 +251,7 @@ pub(crate) fn check_keyboard_focus_lost(
 
 /// Synchronize available monitors as reported by [`winit`] with [`Monitor`] entities in the world.
 pub fn create_monitors(
-    event_loop: &ActiveEventLoop,
+    event_loop: &dyn ActiveEventLoop,
     (mut commands, mut monitors): SystemParamItem<CreateMonitorParams>,
 ) {
     let primary_monitor = event_loop.primary_monitor();
@@ -193,16 +265,22 @@ pub fn create_monitors(
             }
         }
 
-        let size = monitor.size();
-        let position = monitor.position();
+        let size = monitor
+            .current_video_mode()
+            .map(|v| v.size())
+            .unwrap_or_default();
+        let position = monitor.position().unwrap_or_default();
 
         let entity = commands
             .spawn(Monitor {
-                name: monitor.name(),
+                name: monitor.name().map(|n| n.to_string()),
                 physical_height: size.height,
                 physical_width: size.width,
                 physical_position: IVec2::new(position.x, position.y),
-                refresh_rate_millihertz: monitor.refresh_rate_millihertz(),
+                refresh_rate_millihertz: monitor
+                    .current_video_mode()
+                    .and_then(|v| v.refresh_rate_millihertz())
+                    .map(|v| v.get()),
                 scale_factor: monitor.scale_factor(),
                 video_modes: monitor
                     .video_modes()
@@ -210,8 +288,11 @@ pub fn create_monitors(
                         let size = v.size();
                         VideoMode {
                             physical_size: UVec2::new(size.width, size.height),
-                            bit_depth: v.bit_depth(),
-                            refresh_rate_millihertz: v.refresh_rate_millihertz(),
+                            bit_depth: v.bit_depth().map(|b| b.get()).unwrap_or(0),
+                            refresh_rate_millihertz: v
+                                .refresh_rate_millihertz()
+                                .map(|r| r.get())
+                                .unwrap_or(0),
                         }
                     })
                     .collect(),
@@ -253,48 +334,69 @@ pub(crate) fn despawn_windows(
     window_entities: Query<Entity, With<Window>>,
     mut closing_event_writer: MessageWriter<WindowClosing>,
     mut closed_event_writer: MessageWriter<WindowClosed>,
-    mut windows_to_drop: Local<Vec<WindowWrapper<winit::window::Window>>>,
     mut exit_event_reader: MessageReader<AppExit>,
     _non_send_marker: NonSendMarker,
 ) {
-    // Drop all the windows that are waiting to be closed
-    windows_to_drop.clear();
+    // Drop all the windows closed last frame
+    let closed_last_frame =
+        WINIT_WINDOWS.with_borrow_mut(|winit_windows| core::mem::take(&mut winit_windows.closed));
+    drop(closed_last_frame);
     for window in closing.iter() {
         closing_event_writer.write(WindowClosing { window });
     }
-    for window in closed.read() {
-        info!("Closing window {}", window);
-        // Guard to verify that the window is in fact actually gone,
-        // rather than having the component added
-        // and removed in the same frame.
-        if !window_entities.contains(window) {
-            WINIT_WINDOWS.with_borrow_mut(|winit_windows| {
-                if let Some(window) = winit_windows.remove_window(window) {
-                    // Keeping WindowWrapper that are dropped for one frame
-                    // Otherwise the last `Arc` of the window could be in the rendering thread, and dropped there
-                    // This would hang on macOS
-                    // Keeping the wrapper and dropping it next frame in this system ensure its dropped in the main thread
-                    windows_to_drop.push(window);
-                }
-            });
+    // Guard to verify that the window is in fact actually gone,
+    // rather than having the component added
+    // and removed in the same frame.
+    let closed: Vec<Entity> = closed
+        .read()
+        .filter(|&window| !window_entities.contains(window))
+        .collect();
+    WINIT_WINDOWS.with_borrow_mut(|winit_windows| {
+        // Popup depths must be read before any window is removed, since removing a parent
+        // loses the link from its popups.
+        let depths: Vec<usize> = closed
+            .iter()
+            .map(|&window| winit_windows.popup_depth(window))
+            .collect();
+        for (&window, depth) in closed.iter().zip(depths) {
+            info!("Closing window {}", window);
+            if let Some(wrapper) = winit_windows.remove_window(window) {
+                // Keeping WindowWrapper that are dropped for one frame
+                // Otherwise the last `Arc` of the window could be in the rendering thread, and dropped there
+                // This would hang on macOS
+                // Keeping the wrapper and dropping it next frame in this system ensure its dropped in the main thread
+                winit_windows.closed.push((depth, wrapper));
+            }
             closed_event_writer.write(WindowClosed { window });
         }
-    }
+    });
 
     // On macOS, many things need to be dropped on the main thread, or the app will hang:
     // - notify the rendering thread the windows are about to close
-    // - take the `WindowWrapper`s out of `WINIT_WINDOWS` and into the local `windows_to_drop`
+    // - take the `WindowWrapper`s out of `WINIT_WINDOWS` and into `WinitWindows::closed`
     if !exit_event_reader.is_empty() {
         exit_event_reader.clear();
         WINIT_WINDOWS.with_borrow_mut(|winit_windows| {
-            for window in window_entities.iter() {
+            let depths: Vec<usize> = window_entities
+                .iter()
+                .map(|window| winit_windows.popup_depth(window))
+                .collect();
+            for (window, depth) in window_entities.iter().zip(depths) {
                 closing_event_writer.write(WindowClosing { window });
                 if let Some(wrapper) = winit_windows.remove_window(window) {
-                    windows_to_drop.push(wrapper);
+                    winit_windows.closed.push((depth, wrapper));
                 }
             }
         });
     }
+
+    // Popups must be destroyed before their parents (Wayland treats anything else as a protocol
+    // error), so drop the deepest popups first when `closed` is cleared next frame.
+    WINIT_WINDOWS.with_borrow_mut(|winit_windows| {
+        winit_windows
+            .closed
+            .sort_by_key(|&(depth, _)| core::cmp::Reverse(depth));
+    });
 }
 
 /// The cached state of the window so we can check which properties were changed from within the app.
@@ -316,7 +418,13 @@ pub(crate) struct CachedCursorOptions(CursorOptions);
 pub(crate) fn changed_windows(
     mut commands: Commands,
     mut changed_windows: Query<
-        (Entity, &mut Window, &mut CachedWindow, Option<&OnMonitor>),
+        (
+            Entity,
+            &mut Window,
+            &mut CachedWindow,
+            Option<&OnMonitor>,
+            Has<PopupOf>,
+        ),
         Changed<Window>,
     >,
     monitors: Res<WinitMonitors>,
@@ -324,7 +432,7 @@ pub(crate) fn changed_windows(
     _non_send_marker: NonSendMarker,
 ) {
     WINIT_WINDOWS.with_borrow(|winit_windows| {
-        for (entity, mut window, mut cache, monitor_relationship) in &mut changed_windows {
+        for (entity, mut window, mut cache, monitor_relationship, is_popup) in &mut changed_windows {
             let Some(winit_window) = winit_windows.get_window(entity) else {
                 continue;
             };
@@ -333,10 +441,11 @@ pub(crate) fn changed_windows(
                 winit_window.set_title(window.title.as_str());
             }
 
-            if window.mode != cache.mode {
+            // Popups are placed by their `PopupPositioner`, see `changed_popup_positioners`.
+            if window.mode != cache.mode && !is_popup {
                 let new_mode = match window.mode {
                     WindowMode::BorderlessFullscreen(monitor_selection) => {
-                        Some(Some(winit::window::Fullscreen::Borderless(select_monitor(
+                        Some(Some(Fullscreen::Borderless(select_monitor(
                             &monitors,
                             winit_window.primary_monitor(),
                             winit_window.current_monitor(),
@@ -368,6 +477,7 @@ pub(crate) fn changed_windows(
             // Set position before size so the window is on the correct monitor
             // (and thus using the correct scale factor) when size is applied.
             if window.position != cache.position
+                && !is_popup
                 && let Some(position) = crate::winit_window_position(
                     &window.position,
                     &window.resolution,
@@ -381,7 +491,7 @@ pub(crate) fn changed_windows(
                     };
 
                     if should_set {
-                        winit_window.set_outer_position(position);
+                        winit_window.set_outer_position(position.into());
                     }
                 }
 
@@ -397,7 +507,7 @@ pub(crate) fn changed_windows(
 
                 if cache_physical_size != requested_physical_size {
                     // In `None` case, the request will be handled by winit::event::WindowEvent::Resized
-                    if let Some(new_physical_size) = winit_window.request_inner_size(requested_physical_size) {
+                    if let Some(new_physical_size) = winit_window.request_surface_size(requested_physical_size.into()) {
                         let event = react_to_resize(entity, &mut window, new_physical_size);
                         window_event.write(event.into());
                     }
@@ -420,7 +530,7 @@ pub(crate) fn changed_windows(
             {
                 let position = PhysicalPosition::new(requested_position.x, requested_position.y);
 
-                if let Err(err) = winit_window.set_cursor_position(position) {
+                if let Err(err) = winit_window.set_cursor_position(position.into()) {
                     error!("could not set cursor position: {}", err);
                 }
             }
@@ -443,19 +553,19 @@ pub(crate) fn changed_windows(
 
             if window.resize_constraints != cache.resize_constraints {
                 let constraints = window.resize_constraints.check_constraints();
-                let min_inner_size = LogicalSize {
+                let min_surface_size = LogicalSize {
                     width: constraints.min_width,
                     height: constraints.min_height,
                 };
-                let max_inner_size = LogicalSize {
+                let max_surface_size = LogicalSize {
                     width: constraints.max_width,
                     height: constraints.max_height,
                 };
 
-                winit_window.set_min_inner_size(Some(min_inner_size));
-                winit_window.set_max_inner_size(
+                winit_window.set_min_surface_size(Some(min_surface_size.into()));
+                winit_window.set_max_surface_size(
                     if constraints.max_width.is_finite() && constraints.max_height.is_finite() {
-                        Some(max_inner_size)
+                        Some(max_surface_size.into())
                     } else {
                         None
                     },
@@ -528,8 +638,8 @@ pub(crate) fn changed_windows(
 
             if window.ime_position != cache.ime_position {
                 winit_window.set_ime_cursor_area(
-                    LogicalPosition::new(window.ime_position.x, window.ime_position.y),
-                    PhysicalSize::new(10, 10),
+                    LogicalPosition::new(window.ime_position.x, window.ime_position.y).into(),
+                    PhysicalSize::new(10, 10).into(),
                 );
             }
 
@@ -587,6 +697,21 @@ pub(crate) fn changed_windows(
     });
 }
 
+/// Propagates [`PopupPositioner`] changes to the [`winit`] backend.
+pub(crate) fn changed_popup_positioners(
+    changed_positioners: Query<(Entity, &PopupPositioner), Changed<PopupPositioner>>,
+    _non_send_marker: NonSendMarker,
+) {
+    WINIT_WINDOWS.with_borrow(|winit_windows| {
+        for (entity, positioner) in &changed_positioners {
+            // Popups that aren't created yet get their positioner on creation.
+            if let Some(winit_window) = winit_windows.get_window(entity) {
+                winit_window.set_positioner(convert_popup_positioner(positioner));
+            }
+        }
+    });
+}
+
 pub(crate) fn changed_cursor_options(
     mut changed_windows: Query<
         (
@@ -608,7 +733,7 @@ pub(crate) fn changed_cursor_options(
             };
             // Don't check the cache for the grab mode. It can change through external means, leaving the cache outdated.
             if let Err(err) =
-                crate::winit_windows::attempt_grab(winit_window, cursor_options.grab_mode)
+                crate::winit_windows::attempt_grab(&***winit_window, cursor_options.grab_mode)
             {
                 warn!(
                     "Could not set cursor grab mode for window {}: {}",
