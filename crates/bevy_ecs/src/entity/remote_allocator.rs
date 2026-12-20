@@ -43,6 +43,7 @@ use log::warn;
 use nonmax::NonMaxU32;
 
 use super::{Entity, EntityIndex, EntitySetIterator};
+use crate::component::LOW_COMPONENT_IDS;
 
 /// This is the item we store in the free list.
 /// Effectively, this is a `MaybeUninit<Entity>` where uninit is represented by `Entity::PLACEHOLDER`.
@@ -796,6 +797,40 @@ impl FreshAllocator {
     }
 }
 
+/// Hands out entity indices in the low range, `[0, LOW_COMPONENT_IDS)`, for component ids.
+///
+/// These indices are never freed and never reused (Invariant L): a low component id always has
+/// generation [`EntityGeneration::FIRST`](super::EntityGeneration::FIRST).
+struct LowAllocator {
+    /// The next low index to give out.
+    next: AtomicU32,
+}
+
+impl LowAllocator {
+    /// Allocates a low [`Entity`], or returns `None` if the low range is used up.
+    #[inline]
+    fn alloc(&self) -> Option<Entity> {
+        let mut index = self.next.load(Ordering::Relaxed);
+        loop {
+            if index >= LOW_COMPONENT_IDS {
+                return None;
+            }
+            match self.next.compare_exchange_weak(
+                index,
+                index + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(current) => index = current,
+            }
+        }
+        // SAFETY: `index < LOW_COMPONENT_IDS < u32::MAX`.
+        let index = unsafe { EntityIndex::new(NonMaxU32::new_unchecked(index)) };
+        Some(Entity::from_index(index))
+    }
+}
+
 /// An [`Iterator`] returning a sequence of [`EntityIndex`] values from an [`Allocator`] that are never aliased.
 /// These rows have never been given out before.
 ///
@@ -828,17 +863,24 @@ struct SharedAllocator {
     /// The entities pending reuse
     free: FreeList,
     fresh: FreshAllocator,
+    /// The allocator for low component ids.
+    low: LowAllocator,
     /// Tracks whether or not the primary [`Allocator`] has been closed or not.
     is_closed: AtomicBool,
 }
 
 impl SharedAllocator {
-    /// Constructs a [`SharedAllocator`]
-    fn new() -> Self {
+    /// Constructs a [`SharedAllocator`] whose next low index is `next_low`
+    /// and whose next fresh index is `next_fresh`.
+    fn new(next_low: u32, next_fresh: u32) -> Self {
+        debug_assert!(next_fresh >= LOW_COMPONENT_IDS);
         Self {
             free: FreeList::new(),
             fresh: FreshAllocator {
-                next_entity_index: AtomicU32::new(0),
+                next_entity_index: AtomicU32::new(next_fresh),
+            },
+            low: LowAllocator {
+                next: AtomicU32::new(next_low),
             },
             is_closed: AtomicBool::new(false),
         }
@@ -912,10 +954,39 @@ impl Default for Allocator {
 impl Allocator {
     /// Constructs a new [`Allocator`]
     pub(super) fn new() -> Self {
+        Self::with_shared(SharedAllocator::new(0, LOW_COMPONENT_IDS))
+    }
+
+    fn with_shared(shared: SharedAllocator) -> Self {
         Self {
-            shared: Arc::new(SharedAllocator::new()),
+            shared: Arc::new(shared),
             local_free: Box::new(ArrayVec::new()),
         }
+    }
+
+    /// Constructs a new [`Allocator`] with no free entities, which keeps the low component ids
+    /// of `self` allocated and gives out fresh indices starting at `next_fresh`.
+    pub(super) fn restarted(&self, next_fresh: u32) -> Self {
+        Self::with_shared(SharedAllocator::new(
+            self.shared.low.next.load(Ordering::Relaxed),
+            next_fresh.max(LOW_COMPONENT_IDS),
+        ))
+    }
+
+    /// Allocates an [`Entity`] for a new component id.
+    ///
+    /// This takes a low index while any remain, and otherwise allocates a normal entity.
+    #[inline]
+    pub(super) fn alloc_component_id(&self) -> Entity {
+        self.shared.low.alloc().unwrap_or_else(|| self.alloc())
+    }
+
+    /// Marks every low index below `index` as allocated.
+    pub(super) fn reserve_low_until(&mut self, index: u32) {
+        self.shared
+            .low
+            .next
+            .fetch_max(index.min(LOW_COMPONENT_IDS), Ordering::Relaxed);
     }
 
     /// Allocates a new [`Entity`], reusing a freed index if one exists.
@@ -953,6 +1024,10 @@ impl Allocator {
     /// Frees the entity allowing it to be reused.
     #[inline]
     pub(super) fn free(&mut self, entity: Entity) {
+        debug_assert!(
+            entity.index_u32() >= LOW_COMPONENT_IDS,
+            "low component ids are never freed"
+        );
         if self.local_free.is_full() {
             self.flush_freed();
         }
@@ -972,6 +1047,12 @@ impl Allocator {
     /// Frees the entities allowing them to be reused.
     #[inline]
     pub(super) fn free_many(&mut self, entities: &[Entity]) {
+        debug_assert!(
+            entities
+                .iter()
+                .all(|entity| entity.index_u32() >= LOW_COMPONENT_IDS),
+            "low component ids are never freed"
+        );
         if self.local_free.try_extend_from_slice(entities).is_err() {
             // SAFETY: We have `&mut self`.
             unsafe {

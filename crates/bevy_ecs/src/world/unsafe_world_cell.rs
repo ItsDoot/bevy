@@ -17,7 +17,7 @@ use crate::{
     observer::Observers,
     prelude::Component,
     query::{QueryAccessError, ReleaseStateQueryData, SingleEntityQueryData},
-    resource::{Resource, ResourceEntities},
+    resource::{Resource, IS_RESOURCE},
     storage::{ComponentSparseSet, Storages, Table},
     system::Commands,
 };
@@ -343,15 +343,15 @@ impl<'w> UnsafeWorldCell<'w> {
         &unsafe { self.world_metadata() }.components
     }
 
-    /// Retrieves this world's resource-entity map.
+    /// Returns the entity of the resource `component_id`, if the resource has been inserted
+    /// at least once.
     ///
-    /// # Safety
-    /// The caller must have exclusive read or write access to the resources that are updated in the cache.
+    /// A resource is stored on the entity of its own component id, which has
+    /// [`IsResource`](crate::resource::IsResource) once the resource has been inserted.
     #[inline]
-    pub unsafe fn resource_entities(self) -> &'w ResourceEntities {
-        // SAFETY:
-        // - we only access world metadata
-        &unsafe { self.world_metadata() }.resource_entities
+    fn resource_entity(self, component_id: ComponentId) -> Option<UnsafeEntityCell<'w>> {
+        let entity = self.get_entity(component_id.entity()).ok()?;
+        entity.contains_id(IS_RESOURCE).then_some(entity)
     }
 
     /// Retrieves this world's collection of [removed components](RemovedComponentMessages).
@@ -519,9 +519,7 @@ impl<'w> UnsafeWorldCell<'w> {
     /// - no mutable reference to the resource exists at the same time
     #[inline]
     pub unsafe fn get_resource_by_id(self, component_id: ComponentId) -> Option<Ptr<'w>> {
-        // SAFETY: We have permission to access the resource of `component_id`.
-        let entity = unsafe { self.resource_entities() }.get(component_id)?;
-        let entity_cell = self.get_entity(entity).ok()?;
+        let entity_cell = self.resource_entity(component_id)?;
         // SAFETY: Exclusive access per preconditions
         unsafe { entity_cell.get_by_id(component_id) }
     }
@@ -605,9 +603,7 @@ impl<'w> UnsafeWorldCell<'w> {
         component_id: ComponentId,
     ) -> Option<MutUntyped<'w>> {
         self.assert_allows_mutable_access();
-        // SAFETY: We have permission to access the resource of `component_id`.
-        let entity = unsafe { self.resource_entities() }.get(component_id)?;
-        let entity_cell = self.get_entity(entity).ok()?;
+        let entity_cell = self.resource_entity(component_id)?;
         // SAFETY: Access permissions and uniqueness per preconditions
         unsafe { entity_cell.get_mut_by_id(component_id).ok() }
     }
@@ -704,10 +700,10 @@ impl<'w> UnsafeWorldCell<'w> {
         self,
         component_id: ComponentId,
     ) -> Option<(Ptr<'w>, ComponentTickCells<'w>)> {
-        // SAFETY: We have permission to access the resource of `component_id`.
-        let entity = unsafe { self.resource_entities() }.get(component_id)?;
+        let entity_cell = self.resource_entity(component_id)?;
+        let entity = entity_cell.id();
         let storage_type = self.components().get_info(component_id)?.storage_type();
-        let location = self.get_entity(entity).ok()?.location();
+        let location = entity_cell.location();
         // SAFETY:
         // - caller ensures there is no `&mut World`
         // - caller ensures there are no mutable borrows of this resource

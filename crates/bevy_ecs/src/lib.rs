@@ -367,6 +367,8 @@ mod tests {
     #[test]
     fn spawning_with_manual_entity_allocation() {
         let mut world = World::new();
+        // Registering a component spawns its component entity, so register before counting.
+        world.register_bundle::<(TableStored, A)>();
         let start = world.entities().count_spawned();
         let e1 = world.entity_allocator_mut().alloc();
         world.spawn_at(e1, (TableStored("abc"), A(123))).unwrap();

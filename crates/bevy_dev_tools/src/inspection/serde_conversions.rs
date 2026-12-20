@@ -4,29 +4,6 @@ use bevy_ecs::{query::SpawnDetails, reflect::AppTypeRegistry, world::World};
 use bevy_reflect::{serde::TypedReflectSerializer, PartialReflect};
 use serde::{ser::SerializeStruct, Serializer};
 
-/// Serializes a [`ComponentId`](bevy_ecs::component::ComponentId) as its integer index.
-pub mod component_id {
-    use bevy_ecs::component::ComponentId;
-    use serde::{Deserialize, Serialize};
-
-    /// Serializes a [`ComponentId`] as its index.
-    pub fn serialize<S>(id: &ComponentId, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        id.index().serialize(serializer)
-    }
-
-    /// Deserializes a [`ComponentId`] from its index.
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<ComponentId, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let index = usize::deserialize(deserializer)?;
-        Ok(ComponentId::new(index))
-    }
-}
-
 /// Serializes an [`ArchetypeId`](bevy_ecs::archetype::ArchetypeId) as its integer index.
 pub mod archetype_id {
     use bevy_ecs::archetype::ArchetypeId;
@@ -47,33 +24,6 @@ pub mod archetype_id {
     {
         let index = usize::deserialize(deserializer)?;
         Ok(ArchetypeId::new(index))
-    }
-}
-
-/// Serializes a slice of [`ComponentId`](bevy_ecs::component::ComponentId)s as a sequence of indexes.
-pub mod slice_component_id {
-    use bevy_ecs::component::ComponentId;
-    use serde::{ser::SerializeSeq, Deserialize};
-
-    /// Serializes a slice of [`ComponentId`]s as a sequence of indexes.
-    pub fn serialize<S>(ids: &[ComponentId], serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        let mut seq = serializer.serialize_seq(Some(ids.len()))?;
-        for id in ids {
-            seq.serialize_element(&id.index())?;
-        }
-        seq.end()
-    }
-
-    /// Deserializes a sequence of indexes into a `Vec<ComponentId>`.
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<ComponentId>, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let indexes: Vec<usize> = Vec::deserialize(deserializer)?;
-        Ok(indexes.into_iter().map(ComponentId::new).collect())
     }
 }
 
@@ -163,44 +113,6 @@ pub mod storage_type {
     }
 }
 
-/// Serializes a `HashMap<ComponentId, ComponentTypeMetadata>` with integer indexes as keys.
-pub mod hash_map_component_id_component_type_metadata {
-    use crate::inspection::component_inspection::ComponentTypeMetadata;
-    use bevy_ecs::component::ComponentId;
-    use bevy_platform::collections::HashMap;
-    use serde::{ser::SerializeMap, Deserialize, Deserializer, Serializer};
-
-    /// Serializes the map, using each key's index as the entry key.
-    pub fn serialize<S>(
-        map: &HashMap<ComponentId, ComponentTypeMetadata>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut entries = serializer.serialize_map(Some(map.len()))?;
-        for (key, value) in map {
-            entries.serialize_entry(&key.index(), value)?;
-        }
-        entries.end()
-    }
-
-    /// Deserializes a map of indexes into a `HashMap<ComponentId, ComponentTypeMetadata>`.
-    pub fn deserialize<'de, D>(
-        deserializer: D,
-    ) -> Result<HashMap<ComponentId, ComponentTypeMetadata>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let index_to_metadata: HashMap<usize, ComponentTypeMetadata> =
-            HashMap::deserialize(deserializer)?;
-        Ok(index_to_metadata
-            .into_iter()
-            .map(|(key, value)| (ComponentId::new(key), value))
-            .collect())
-    }
-}
-
 /// Serializes [`SpawnDetails`] as a struct with a `tick` and an optional `location`.
 pub fn serialize_spawn_details<S>(
     spawn_details: &SpawnDetails,
@@ -272,7 +184,7 @@ mod tests {
     };
     use bevy_ecs::{
         archetype::ArchetypeId,
-        component::{Component, ComponentId, StorageType},
+        component::{Component, StorageType},
         name::Name,
         reflect::{ReflectComponent, ReflectResource},
         resource::Resource,
@@ -303,13 +215,7 @@ mod tests {
     }
 
     #[derive(Serialize, Deserialize, PartialEq, Debug)]
-    struct ComponentIdWrapper(#[serde(with = "component_id")] ComponentId);
-
-    #[derive(Serialize, Deserialize, PartialEq, Debug)]
     struct ArchetypeIdWrapper(#[serde(with = "archetype_id")] ArchetypeId);
-
-    #[derive(Serialize, Deserialize, PartialEq, Debug)]
-    struct SliceComponentIdWrapper(#[serde(with = "slice_component_id")] Vec<ComponentId>);
 
     #[derive(Serialize, Deserialize, PartialEq, Debug)]
     struct DebugNameWrapper(#[serde(with = "debug_name")] DebugName);
@@ -328,11 +234,15 @@ mod tests {
     }
 
     #[test]
-    fn component_id_round_trips_as_index() {
-        let wrapper = ComponentIdWrapper(ComponentId::new(3));
+    fn component_id_round_trips_as_entity() {
+        let mut world = World::new();
+        let id = world.register_component::<Health>();
 
-        assert_eq!(serde_json::to_string(&wrapper).unwrap(), "3");
-        assert_eq!(round_trip(&wrapper), wrapper);
+        assert_eq!(
+            serde_json::to_string(&id).unwrap(),
+            serde_json::to_string(&id.entity()).unwrap()
+        );
+        assert_eq!(round_trip(&id), id);
     }
 
     #[test]
@@ -340,14 +250,6 @@ mod tests {
         let wrapper = ArchetypeIdWrapper(ArchetypeId::new(2));
 
         assert_eq!(serde_json::to_string(&wrapper).unwrap(), "2");
-        assert_eq!(round_trip(&wrapper), wrapper);
-    }
-
-    #[test]
-    fn slice_component_id_round_trips_as_indexes() {
-        let wrapper = SliceComponentIdWrapper(vec![ComponentId::new(0), ComponentId::new(5)]);
-
-        assert_eq!(serde_json::to_string(&wrapper).unwrap(), "[0,5]");
         assert_eq!(round_trip(&wrapper), wrapper);
     }
 
@@ -394,8 +296,8 @@ mod tests {
         let map = ComponentMetadataMap::generate(&world);
         let restored: ComponentMetadataMap = round_trip(&map);
 
-        let mut original_keys: Vec<usize> = map.keys().map(|key| key.index()).collect();
-        let mut restored_keys: Vec<usize> = restored.keys().map(|key| key.index()).collect();
+        let mut original_keys: Vec<_> = map.keys().copied().collect();
+        let mut restored_keys: Vec<_> = restored.keys().copied().collect();
         original_keys.sort_unstable();
         restored_keys.sort_unstable();
 

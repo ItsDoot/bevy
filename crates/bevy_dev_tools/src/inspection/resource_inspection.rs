@@ -13,10 +13,6 @@ use core::{
 #[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 pub struct ResourceInspection {
     /// The [`ComponentId`] of the resource.
-    #[cfg_attr(
-        feature = "serialize",
-        serde(with = "crate::inspection::serde_conversions::component_id")
-    )]
     pub component_id: ComponentId,
     /// The type name of the resource.
     #[cfg_attr(
@@ -58,13 +54,7 @@ pub enum ResourceInspectionError {
     /// The resource type was not registered in the world.
     ResourceNotRegistered(&'static str),
     /// The resource ID provided was not registered in the world.
-    ResourceIdNotRegistered(
-        #[cfg_attr(
-            feature = "serialize",
-            serde(with = "crate::inspection::serde_conversions::component_id")
-        )]
-        ComponentId,
-    ),
+    ResourceIdNotRegistered(ComponentId),
 }
 
 impl Display for ResourceInspectionError {

@@ -44,10 +44,6 @@ pub struct ArchetypeSummary {
     /// How many entities are in this archetype.
     pub entity_count: usize,
     /// What components define this archetype.
-    #[cfg_attr(
-        feature = "serialize",
-        serde(with = "crate::inspection::serde_conversions::slice_component_id")
-    )]
     pub component_ids: Vec<ComponentId>,
     /// The names of the components defining this archetype.
     ///
@@ -158,7 +154,7 @@ pub trait WorldSummaryExt {
 impl WorldSummaryExt for World {
     fn summarize(&self, settings: SummarySettings) -> WorldSummary {
         let total_entities = self.entity_count();
-        let total_send_resources = self.resource_entities().iter().count();
+        let total_send_resources = self.resource_ids().count();
         let total_non_send_resources = self.storages().non_sends.len();
         let total_archetypes = self.archetypes().len();
         let mut archetype_summaries: Vec<ArchetypeSummary> = self
@@ -176,8 +172,8 @@ impl WorldSummaryExt for World {
                             self.components()
                                 .get_name(*component_id)
                                 .unwrap_or_else(|| {
-                                    let component_index = component_id.index();
-                                    DebugName::owned(format!("Component #{component_index}"))
+                                    let component_entity = component_id.entity();
+                                    DebugName::owned(format!("Component #{component_entity}"))
                                 })
                         })
                         .collect(),

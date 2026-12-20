@@ -60,7 +60,7 @@ pub fn fuzzy_match_resource_name(
 ) -> Vec<(f64, ComponentId)> {
     // We can restrict the candidate set to the component id values that are registered as resources,
     // allowing us to share code with the component equivalent above.
-    let candidates = world.resource_entities().iter().map(|(id, _)| id);
+    let candidates = world.resource_ids();
     fuzzy_name_to_id(world, fuzzy_name, candidates, threshold)
 }
 

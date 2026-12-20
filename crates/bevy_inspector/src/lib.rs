@@ -244,7 +244,7 @@ pub enum InspectorMode {
 /// [`ShortName`]: bevy_utils::prelude::ShortName
 pub(crate) fn component_short_name(world: &World, component_id: ComponentId) -> String {
     let Some(info) = world.components().get_info(component_id) else {
-        return component_id.index().to_string();
+        return component_id.entity().to_string();
     };
     info.type_id()
         .and_then(|type_id| {

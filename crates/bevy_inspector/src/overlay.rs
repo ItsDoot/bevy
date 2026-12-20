@@ -1341,7 +1341,7 @@ mod tests {
     fn resource_row(app: &mut App) -> Option<Entity> {
         let world = app.world_mut();
         let id = world.component_id::<Marker>()?;
-        let inspected = world.resource_entities().get(id)?;
+        let inspected = world.resource_entity_by_id(id)?;
         world
             .query::<(Entity, &InspectorResourceRow)>()
             .iter(world)

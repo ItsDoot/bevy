@@ -37,9 +37,10 @@ use crate::{
         CheckChangeTicks, ComponentTicks, ComponentTicksMut, MaybeLocation, MutUntyped, Tick,
     },
     component::{
-        Component, ComponentDescriptor, ComponentId, ComponentIds, ComponentInfo, Components,
-        ComponentsQueuedRegistrator, ComponentsRegistrator, Mutable, RequiredComponents,
-        RequiredComponentsError,
+        Component, ComponentDescriptor, ComponentId, ComponentInfo, ComponentLayout, Components,
+        ComponentsQueuedRegistrator, ComponentsRegistrator, IsComponent, Mutable,
+        RequiredComponents, RequiredComponentsError, COMPONENT_LAYOUT, FIRST_USER_COMPONENT,
+        IS_COMPONENT, NAME,
     },
     entity::{Entities, Entity, EntityAllocator, EntityNotSpawnedError, SpawnError},
     entity_disabling::DefaultQueryFilters,
@@ -49,10 +50,11 @@ use crate::{
         RemovedComponentMessages, ADD, DESPAWN, DISCARD, INSERT, REMOVE,
     },
     message::{Message, MessageId, Messages, WriteBatchIds},
+    name::Name,
     observer::Observers,
     query::{QueryData, QueryFilter, QueryState},
     relationship::RelationshipHookMode,
-    resource::{IsResource, Resource, ResourceEntities, IS_RESOURCE},
+    resource::{IsResource, Resource, IS_RESOURCE},
     schedule::{Schedule, ScheduleLabel, Schedules},
     storage::{NonSendData, Storages, TableId},
     system::Commands,
@@ -99,8 +101,6 @@ pub struct World {
     pub(crate) entities: Entities,
     pub(crate) entity_allocator: EntityAllocator,
     pub(crate) components: Components,
-    pub(crate) component_ids: ComponentIds,
-    pub(crate) resource_entities: ResourceEntities,
     pub(crate) archetypes: Archetypes,
     pub(crate) storages: Storages,
     pub(crate) bundles: Bundles,
@@ -132,7 +132,6 @@ impl Default for World {
             entities: Entities::new(),
             entity_allocator: EntityAllocator::default(),
             components: Default::default(),
-            resource_entities: Default::default(),
             archetypes: Archetypes::new(),
             storages: Default::default(),
             bundles: Default::default(),
@@ -146,7 +145,6 @@ impl Default for World {
             last_trigger_id: 0,
             command_queue_start: 0,
             command_queue: SyncUnsafeCell::new(CommandQueue::silent()),
-            component_ids: ComponentIds::default(),
         };
         world.bootstrap();
         world
@@ -180,8 +178,25 @@ impl World {
         let archetype_created = self.register_event_key::<ArchetypeCreated>();
         assert_eq!(ARCHETYPE_CREATED, archetype_created);
 
-        // This sets up `Disabled` as a disabling component, via the FromWorld impl
+        // The components of component entities. These are registered without flushing,
+        // because spawning a component entity needs all three.
+        let mut registrator = self.components_registrator();
+        let is_component = registrator.register_component::<IsComponent>();
+        assert_eq!(IS_COMPONENT, is_component);
+        let component_layout = registrator.register_component::<ComponentLayout>();
+        assert_eq!(COMPONENT_LAYOUT, component_layout);
+        let name = registrator.register_component::<Name>();
+        assert_eq!(NAME, name);
+
+        // Low ids up to `FIRST_USER_COMPONENT` are reserved for builtins.
+        self.entity_allocator
+            .reserve_low_until(FIRST_USER_COMPONENT);
+
+        // This sets up `Disabled` and `IsComponent` as disabling components, via the FromWorld impl
         self.init_resource::<DefaultQueryFilters>();
+
+        // Spawn the entities of every component registered so far.
+        self.flush_components();
     }
     /// Creates a new empty [`World`].
     ///
@@ -261,10 +276,38 @@ impl World {
         &self.components
     }
 
-    /// Retrieves this world's [`ResourceEntities`].
+    /// Returns the entity of the resource with the given [`ComponentId`], if the resource has
+    /// been inserted at least once.
+    ///
+    /// A resource is stored on the entity of its own component id, which gains [`IsResource`]
+    /// the first time the resource is inserted, and keeps it when the resource is removed.
     #[inline]
-    pub fn resource_entities(&self) -> &ResourceEntities {
-        &self.resource_entities
+    pub fn resource_entity_by_id(&self, component_id: ComponentId) -> Option<Entity> {
+        let entity = component_id.entity();
+        self.get_entity(entity)
+            .is_ok_and(|entity| entity.contains_id(IS_RESOURCE))
+            .then_some(entity)
+    }
+
+    /// Iterates over the ids of the resources that have been inserted at least once.
+    ///
+    /// See [`World::resource_entity_by_id`].
+    pub fn resource_ids(&self) -> impl Iterator<Item = ComponentId> + '_ {
+        self.archetypes
+            .iter()
+            .filter(|archetype| archetype.contains(IS_RESOURCE))
+            .flat_map(crate::archetype::Archetype::entities)
+            .filter_map(|entity| self.components.id_of(entity.id()))
+    }
+
+    /// Returns the entity of the component `component_id` for inserting a resource on it.
+    ///
+    /// This spawns pending component entities first if needed.
+    pub(crate) fn resource_entity_mut(&mut self, component_id: ComponentId) -> EntityWorldMut<'_> {
+        if !self.entities.contains_spawned(component_id.entity()) {
+            self.flush_components();
+        }
+        self.entity_mut(component_id.entity())
     }
 
     /// Prepares a [`ComponentsQueuedRegistrator`] for the world.
@@ -273,14 +316,14 @@ impl World {
     #[inline]
     pub fn components_queue(&self) -> ComponentsQueuedRegistrator<'_> {
         // SAFETY: These are from the same world.
-        unsafe { ComponentsQueuedRegistrator::new(&self.components, &self.component_ids) }
+        unsafe { ComponentsQueuedRegistrator::new(&self.components, &self.entity_allocator) }
     }
 
     /// Prepares a [`ComponentsRegistrator`] for the world.
     #[inline]
     pub fn components_registrator(&mut self) -> ComponentsRegistrator<'_> {
         // SAFETY: These are from the same world.
-        unsafe { ComponentsRegistrator::new(&mut self.components, &mut self.component_ids) }
+        unsafe { ComponentsRegistrator::new(&mut self.components, &self.entity_allocator) }
     }
 
     /// Retrieves this world's [`Storages`] collection.
@@ -330,7 +373,9 @@ impl World {
             return id;
         }
 
-        self.components_registrator().register_component::<T>()
+        let id = self.components_registrator().register_component::<T>();
+        self.flush_components();
+        id
     }
 
     /// Registers a component type as "disabling",
@@ -615,8 +660,11 @@ impl World {
         &mut self,
         descriptor: ComponentDescriptor,
     ) -> ComponentId {
-        self.components_registrator()
-            .register_component_with_descriptor(descriptor)
+        let id = self
+            .components_registrator()
+            .register_component_with_descriptor(descriptor);
+        self.flush_components();
+        id
     }
 
     /// Registers a new [`Resource`] type and returns the [`ComponentId`] created for it.
@@ -638,9 +686,7 @@ impl World {
         // SAFETY: We just created the `required` and `requiree` components.
         unsafe {
             self.components
-                .register_required_components::<IsResource>(requiree, required, move || {
-                    IsResource::new(requiree)
-                })
+                .register_required_components::<IsResource>(requiree, required, || IsResource)
                 .unwrap();
         }
         requiree
@@ -1528,7 +1574,7 @@ impl World {
         f: impl FnOnce(&mut R) -> S,
     ) -> Result<Option<S>, EntityMutableFetchError> {
         let component_id = self.register_component::<R>();
-        if let Some(entity) = self.resource_entities.get(component_id) {
+        if let Some(entity) = self.resource_entity_by_id(component_id) {
             let mut world = DeferredWorld::from(&mut *self);
             let result = world.modify_component_with_relationship_hook_mode(
                 entity,
@@ -1564,7 +1610,7 @@ impl World {
         component_id: ComponentId,
         f: impl for<'a> FnOnce(MutUntyped<'a>) -> S,
     ) -> Result<Option<S>, EntityMutableFetchError> {
-        if let Some(entity) = self.resource_entities.get(component_id) {
+        if let Some(entity) = self.resource_entity_by_id(component_id) {
             let mut world = DeferredWorld::from(&mut *self);
 
             let result = world.modify_component_by_id_with_relationship_hook_mode(
@@ -1782,7 +1828,9 @@ impl World {
                 *entity = freed;
 
                 // Check if the entity wasn't already freed or reconstructed.
+                // Low indices belong to component ids, which are never reused.
                 matches!(world.entities.get(*entity), Ok(None))
+                    && entity.index_u32() >= crate::component::LOW_COMPONENT_IDS
             });
 
             let (head, tail) = entities_to_despawn.as_slices();
@@ -2043,8 +2091,7 @@ impl World {
         &mut self,
         descriptor: ComponentDescriptor,
     ) -> ComponentId {
-        self.components_registrator()
-            .register_component_with_descriptor(descriptor)
+        self.register_component_with_descriptor(descriptor)
     }
 
     fn insert_resource_if_not_exists_with_caller<R: Resource>(
@@ -2053,26 +2100,19 @@ impl World {
         caller: MaybeLocation,
     ) -> (ComponentId, EntityWorldMut<'_>) {
         let resource_id = self.register_component::<R>();
+        let entity = resource_id.entity();
 
-        if let Some(entity) = self.resource_entities.get(resource_id) {
-            let entity_ref = self.get_entity(entity).expect("ResourceCache is in sync");
-            if !entity_ref.contains_id(resource_id) {
-                let resource = func(self);
-                move_as_ptr!(resource);
-                self.entity_mut(entity).insert_with_caller(
-                    resource,
-                    InsertMode::Replace,
-                    caller,
-                    RelationshipHookMode::Run,
-                );
-            }
-            return (resource_id, self.entity_mut(entity));
+        if !self.contains_resource_by_id(resource_id) {
+            let resource = func(self);
+            move_as_ptr!(resource);
+            self.resource_entity_mut(resource_id).insert_with_caller(
+                resource,
+                InsertMode::Replace,
+                caller,
+                RelationshipHookMode::Run,
+            );
         }
-
-        let resource = func(self);
-        move_as_ptr!(resource);
-        let entity_mut = self.spawn_with_caller(resource, caller); // ResourceCache is updated automatically
-        (resource_id, entity_mut)
+        (resource_id, self.entity_mut(entity))
     }
 
     /// Initializes a new resource and returns the [`ComponentId`] created for it.
@@ -2134,6 +2174,7 @@ impl World {
     pub fn init_non_send<R: 'static + FromWorld>(&mut self) -> ComponentId {
         let caller = MaybeLocation::caller();
         let component_id = self.components_registrator().register_non_send::<R>();
+        self.flush_components();
         if self
             .storages
             .non_sends
@@ -2177,12 +2218,8 @@ impl World {
     #[inline]
     pub fn remove_resource<R: Resource>(&mut self) -> Option<R> {
         let resource_id = self.component_id::<R>()?;
-        let entity = self.resource_entities.get(resource_id)?;
-        let value = self
-            .get_entity_mut(entity)
-            .expect("ResourceCache is in sync")
-            .take::<R>()?;
-        Some(value)
+        let entity = self.resource_entity_by_id(resource_id)?;
+        self.entity_mut(entity).take::<R>()
     }
 
     /// Removes `!Send` data from the world and returns it, if present.
@@ -2215,12 +2252,8 @@ impl World {
     /// Returns `true` if a resource with provided `component_id` exists. Otherwise returns `false`.
     #[inline]
     pub fn contains_resource_by_id(&self, component_id: ComponentId) -> bool {
-        if let Some(entity) = self.resource_entities.get(component_id)
-            && let Ok(entity_ref) = self.get_entity(entity)
-        {
-            return entity_ref.contains_id(component_id);
-        }
-        false
+        self.get_entity(component_id.entity())
+            .is_ok_and(|entity| entity.contains_id(IS_RESOURCE) && entity.contains_id(component_id))
     }
 
     /// Returns `true` if `!Send` data of type `R` exists. Otherwise returns `false`.
@@ -2305,9 +2338,8 @@ impl World {
         &self,
         component_id: ComponentId,
     ) -> Option<ComponentTicks> {
-        let entity = self.resource_entities.get(component_id)?;
-        let entity_ref = self.get_entity(entity).ok()?;
-        entity_ref.get_change_ticks_by_id(component_id)
+        let entity = self.resource_entity_by_id(component_id)?;
+        self.entity(entity).get_change_ticks_by_id(component_id)
     }
 
     /// Gets a reference to the resource of the given type
@@ -2491,7 +2523,7 @@ impl World {
     #[track_caller]
     pub fn resource_entity<R: Resource>(&self) -> Option<Entity> {
         let component_id = self.component_id::<R>()?;
-        self.resource_entities().get(component_id)
+        self.resource_entity_by_id(component_id)
     }
 
     /// Gets an immutable reference to the non-send data of the given type, if it exists.
@@ -2947,7 +2979,7 @@ impl World {
         let change_tick = self.change_tick();
 
         let component_id = self.components.valid_component_id::<R>()?;
-        let entity = self.resource_entities.get(component_id)?;
+        let entity = self.resource_entity_by_id(component_id)?;
         let mut entity_mut = self.get_entity_mut(entity).ok()?;
 
         let mut ticks = entity_mut.get_change_ticks::<R>()?;
@@ -3122,13 +3154,8 @@ impl World {
                 .is_some_and(|required| required.all.contains_key(&IS_RESOURCE)),
             "Resources must require IsResource. Use World::register_resource_with_descriptor before inserting a dynamically registered resource."
         );
-        // if the resource already exists, we replace it on the same entity
-        let mut entity_mut = if let Some(entity) = self.resource_entities.get(component_id) {
-            self.get_entity_mut(entity)
-                .expect("ResourceCache is in sync")
-        } else {
-            self.spawn_empty()
-        };
+        // A resource is stored on the entity of its component id.
+        let mut entity_mut = self.resource_entity_mut(component_id);
         // SAFETY: pointer valid for this component id per precondition
         unsafe {
             entity_mut.insert_by_id_with_caller(
@@ -3234,6 +3261,38 @@ impl World {
     /// this is the only way to complete their registration.
     pub(crate) fn flush_components(&mut self) {
         self.components_registrator().apply_queued_registrations();
+        self.spawn_component_entities();
+    }
+
+    /// Spawns the entity of every registered component that does not have one yet.
+    ///
+    /// Each entity is spawned at its pre-allocated [`ComponentId`] with
+    /// [`IsComponent`], its [`ComponentLayout`] and a [`Name`].
+    fn spawn_component_entities(&mut self) {
+        // Until bootstrap registers `Name`, the components of component entities are incomplete.
+        if !self.components.is_id_valid(NAME) {
+            return;
+        }
+        // Spawning can run hooks and observers that register more components, so repeat
+        // until nothing is pending.
+        loop {
+            let pending = self.components.take_pending_spawns();
+            if pending.is_empty() {
+                break;
+            }
+            for id in pending {
+                // SAFETY: only registered components are pushed to `pending_spawns`.
+                let info = unsafe { self.components.get_info_unchecked(id) };
+                let bundle = (
+                    IsComponent,
+                    ComponentLayout::of(info),
+                    Name::new(alloc::format!("{}", info.name())),
+                );
+                if let Err(error) = self.spawn_at(id.entity(), bundle) {
+                    panic!("could not spawn the entity of component {id:?}: {error}");
+                }
+            }
+        }
     }
 
     /// Flushes queued entities and commands.
@@ -3469,7 +3528,10 @@ impl World {
         self.clear_non_send();
     }
 
-    /// Despawns all entities in this [`World`].
+    /// Despawns all entities in this [`World`], except the entities of registered components.
+    ///
+    /// Component entities are respawned with only the components that describe them,
+    /// such as [`IsComponent`] and [`ComponentLayout`]. Components stay registered.
     ///
     /// **Note:** This includes all resources, as they are stored as components.
     /// Any resource fetch to this [`World`] will fail unless they are re-initialized,
@@ -3478,11 +3540,28 @@ impl World {
     /// This can easily cause systems expecting certain resources to immediately start panicking.
     /// Use with caution.
     pub fn clear_entities(&mut self) {
+        // Component ids are entities, and clearing entities must not invalidate them.
+        // Finish queued registrations so every component id is known, then keep the
+        // allocator from giving out any of their indices again.
+        self.flush_components();
+        let next_fresh = self
+            .components
+            .iter_registered()
+            .map(|(id, _)| id.entity().index_u32() + 1)
+            .max()
+            .unwrap_or(0);
+
         self.storages.tables.clear();
         self.storages.sparse_sets.clear_entities();
         self.archetypes.clear_entities();
         self.entities.clear();
-        self.entity_allocator.restart();
+        self.entity_allocator.restart(next_fresh);
+
+        for (id, _) in self.components.iter_registered() {
+            self.entities.restore_generation(id.entity());
+        }
+        self.components.queue_all_spawns();
+        self.spawn_component_entities();
     }
 
     /// Clears all resources in this [`World`].
@@ -3493,9 +3572,10 @@ impl World {
     /// This can easily cause systems expecting certain resources to immediately start panicking.
     /// Use with caution.
     pub fn clear_resources(&mut self) {
-        let pairs: Vec<(ComponentId, Entity)> = self.resource_entities().iter().collect();
-        for (component_id, entity) in pairs {
-            self.entity_mut(entity).remove_by_id(component_id);
+        let ids: Vec<ComponentId> = self.resource_ids().collect();
+        for component_id in ids {
+            self.entity_mut(component_id.entity())
+                .remove_by_id(component_id);
         }
     }
 
@@ -3512,6 +3592,7 @@ impl World {
     #[inline]
     pub fn register_bundle<B: Bundle>(&mut self) -> &BundleInfo {
         let id = self.register_bundle_info::<B>();
+        self.flush_components();
 
         // SAFETY: We just initialized the bundle so its id should definitely be valid.
         unsafe { self.bundles.get(id).unwrap_unchecked() }
@@ -3525,7 +3606,7 @@ impl World {
 
         // SAFETY: These come from the same world. `Self.components_registrator` can't be used since we borrow other fields too.
         let mut registrator =
-            unsafe { ComponentsRegistrator::new(&mut self.components, &mut self.component_ids) };
+            unsafe { ComponentsRegistrator::new(&mut self.components, &self.entity_allocator) };
 
         // SAFETY: `registrator`, `self.storages` and `self.bundles` all come from this world.
         unsafe {
@@ -3542,7 +3623,7 @@ impl World {
 
         // SAFETY: These come from the same world. `Self.components_registrator` can't be used since we borrow other fields too.
         let mut registrator =
-            unsafe { ComponentsRegistrator::new(&mut self.components, &mut self.component_ids) };
+            unsafe { ComponentsRegistrator::new(&mut self.components, &self.entity_allocator) };
 
         // SAFETY: `registrator`, `self.bundles` and `self.storages` are all from this world.
         unsafe {
@@ -3704,14 +3785,14 @@ impl World {
     /// ```
     #[inline]
     pub fn iter_resources(&self) -> impl Iterator<Item = (ComponentId, &ComponentInfo, Ptr<'_>)> {
-        self.resource_entities
-            .iter()
-            .filter_map(|(component_id, entity)| {
-                let component_info = self.components().get_info(component_id)?;
-                let entity_cell = self.get_entity(entity).ok()?;
-                let resource = entity_cell.get_by_id(component_id).ok()?;
-                Some((component_id, component_info, resource))
-            })
+        self.resource_ids().filter_map(|component_id| {
+            let component_info = self.components().get_info(component_id)?;
+            let resource = self
+                .entity(component_id.entity())
+                .get_by_id(component_id)
+                .ok()?;
+            Some((component_id, component_info, resource))
+        })
     }
 
     /// Mutably iterates over all resources in the world.
@@ -3782,29 +3863,24 @@ impl World {
     pub fn iter_resources_mut(
         &mut self,
     ) -> impl Iterator<Item = (ComponentId, &ComponentInfo, MutUntyped<'_>)> {
+        let resource_ids: Vec<ComponentId> = self.resource_ids().collect();
         let unsafe_world = self.as_unsafe_world_cell();
-        // SAFETY: exclusive world access to all resources
-        let resource_entities = unsafe { unsafe_world.resource_entities() };
         let components = unsafe_world.components();
 
-        resource_entities
-            .iter()
-            .filter_map(move |(component_id, entity)| {
-                // SAFETY: If a resource has been initialized, a corresponding ComponentInfo must exist with its ID.
-                let component_info = unsafe { components.get_info_unchecked(component_id) };
+        resource_ids.into_iter().filter_map(move |component_id| {
+            // SAFETY: `resource_ids` only returns registered components.
+            let component_info = unsafe { components.get_info_unchecked(component_id) };
 
-                let entity_cell = unsafe_world.get_entity(entity).ok()?;
+            let entity_cell = unsafe_world.get_entity(component_id.entity()).ok()?;
 
-                // SAFETY:
-                // - We have exclusive world access
-                // - `UnsafeEntityCell::get_mut_by_id` doesn't access components
-                // or resource_entities mutably
-                // - `resource_entities` doesn't contain duplicate entities, so
-                // no duplicate references are created
-                let mut_untyped = unsafe { entity_cell.get_mut_by_id(component_id).ok()? };
+            // SAFETY:
+            // - We have exclusive world access
+            // - `UnsafeEntityCell::get_mut_by_id` doesn't access components mutably
+            // - each resource id is a different entity, so no duplicate references are created
+            let mut_untyped = unsafe { entity_cell.get_mut_by_id(component_id).ok()? };
 
-                Some((component_id, component_info, mut_untyped))
-            })
+            Some((component_id, component_info, mut_untyped))
+        })
     }
 
     /// Gets a pointer to `!Send` data with the id [`ComponentId`] if it exists.
@@ -3854,11 +3930,9 @@ impl World {
     /// **You should prefer to use the typed API [`World::remove_resource`] where possible and only
     /// use this in cases where the actual types are not known at compile time.**
     pub fn remove_resource_by_id(&mut self, component_id: ComponentId) -> bool {
-        if let Some(entity) = self.resource_entities.get(component_id)
-            && let Ok(mut entity_mut) = self.get_entity_mut(entity)
-            && entity_mut.contains_id(component_id)
-        {
-            entity_mut.remove_by_id(component_id);
+        if self.contains_resource_by_id(component_id) {
+            self.entity_mut(component_id.entity())
+                .remove_by_id(component_id);
             true
         } else {
             false
@@ -4332,7 +4406,8 @@ mod tests {
                 )
             };
             let component_id = world.register_resource_with_descriptor(descriptor);
-            assert_eq!(world.entities().count_spawned(), initial_entity_count);
+            // Registering spawns the component entity, but no resource entity.
+            assert_eq!(world.entities().count_spawned(), initial_entity_count + 1);
             assert!(world.get_resource_by_id(component_id).is_none());
             assert!(world
                 .get_required_components_by_id(component_id)
@@ -4345,24 +4420,22 @@ mod tests {
                 // SAFETY: the descriptor was registered with the layout of u64.
                 unsafe {
                     if insert_through_entity {
-                        world.spawn_empty().insert_by_id(component_id, ptr).id()
+                        world
+                            .entity_mut(component_id.entity())
+                            .insert_by_id(component_id, ptr)
+                            .id()
                     } else {
                         world.insert_resource_by_id(component_id, ptr, MaybeLocation::caller());
-                        world.resource_entities().get(component_id).unwrap()
+                        world.resource_entity_by_id(component_id).unwrap()
                     }
                 }
             });
             assert_eq!(
-                world.resource_entities().get(component_id),
+                world.resource_entity_by_id(component_id),
                 Some(resource_entity)
             );
-            assert_eq!(
-                world
-                    .get::<IsResource>(resource_entity)
-                    .unwrap()
-                    .resource_component_id(),
-                component_id
-            );
+            assert_eq!(resource_entity, component_id.entity());
+            assert!(world.entity(resource_entity).contains::<IsResource>());
             let resource = world.get_resource_by_id(component_id).unwrap();
             // SAFETY: the resource was inserted as a u64.
             assert_eq!(unsafe { *resource.deref::<u64>() }, 41);
@@ -4393,7 +4466,7 @@ mod tests {
             assert!(world.remove_resource_by_id(component_id));
             assert!(world.get_resource_by_id(component_id).is_none());
             assert_eq!(
-                world.resource_entities().get(component_id),
+                world.resource_entity_by_id(component_id),
                 Some(resource_entity)
             );
 
@@ -4407,7 +4480,7 @@ mod tests {
             // SAFETY: the resource was inserted as a u64.
             assert_eq!(unsafe { *resource.deref::<u64>() }, 45);
             assert_eq!(
-                world.resource_entities().get(component_id),
+                world.resource_entity_by_id(component_id),
                 Some(resource_entity)
             );
             assert_eq!(world.entities().count_spawned(), initial_entity_count + 1);
@@ -4459,14 +4532,8 @@ mod tests {
                     // SAFETY: `Tracked` is the correct resource type.
                     unsafe { world.insert_resource_by_id(id, ptr, MaybeLocation::caller()) };
                 });
-                let entity = world.resource_entities().get(id).unwrap();
-                assert_eq!(
-                    world
-                        .get::<IsResource>(entity)
-                        .unwrap()
-                        .resource_component_id(),
-                    id
-                );
+                let entity = world.resource_entity_by_id(id).unwrap();
+                assert_eq!(entity, id.entity());
             }
 
             world.insert_resource(Tracked(Arc::clone(&drops)));
@@ -4757,6 +4824,9 @@ mod tests {
         let iterate_and_count_entities = |world: &World, entity_counters: &mut HashMap<_, _>| {
             entity_counters.clear();
             for entity in world.iter_entities() {
+                if entity.contains::<crate::component::IsComponent>() {
+                    continue;
+                }
                 let counter = entity_counters.entry(entity.id()).or_insert(0);
                 *counter += 1;
             }
@@ -4767,7 +4837,7 @@ mod tests {
 
         iterate_and_count_entities(&world, &mut entity_counters);
         assert_eq!(entity_counters[&ent0], 1);
-        assert_eq!(entity_counters.len(), 2);
+        assert_eq!(entity_counters.len(), 1);
 
         // Spawning three more entities and then validating iteration
         let ent1 = world.spawn((Foo, Bar)).id();
@@ -4780,7 +4850,7 @@ mod tests {
         assert_eq!(entity_counters[&ent1], 1);
         assert_eq!(entity_counters[&ent2], 1);
         assert_eq!(entity_counters[&ent3], 1);
-        assert_eq!(entity_counters.len(), 5);
+        assert_eq!(entity_counters.len(), 4);
 
         // Despawning first entity and then validating the iteration
         assert!(world.despawn(ent0));
@@ -4790,7 +4860,7 @@ mod tests {
         assert_eq!(entity_counters[&ent1], 1);
         assert_eq!(entity_counters[&ent2], 1);
         assert_eq!(entity_counters[&ent3], 1);
-        assert_eq!(entity_counters.len(), 4);
+        assert_eq!(entity_counters.len(), 3);
 
         // Spawning three more entities, despawning three and then validating the iteration
         let ent4 = world.spawn(Foo).id();
@@ -4806,7 +4876,7 @@ mod tests {
         assert_eq!(entity_counters[&ent1], 1);
         assert_eq!(entity_counters[&ent5], 1);
         assert_eq!(entity_counters[&ent6], 1);
-        assert_eq!(entity_counters.len(), 4);
+        assert_eq!(entity_counters.len(), 3);
 
         // Despawning remaining entities and then validating the iteration
         assert!(world.despawn(ent1));
@@ -4815,7 +4885,7 @@ mod tests {
 
         iterate_and_count_entities(&world, &mut entity_counters);
 
-        assert_eq!(entity_counters.len(), 1);
+        assert_eq!(entity_counters.len(), 0);
     }
 
     #[test]

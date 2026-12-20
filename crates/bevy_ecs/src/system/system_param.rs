@@ -8,13 +8,13 @@ use crate::{
     archetype::Archetypes,
     bundle::Bundles,
     change_detection::{ComponentTicksMut, ComponentTicksRef, Tick},
-    component::{ComponentId, Components, Mutable},
+    component::{ComponentId, Components, Mutable, IS_COMPONENT},
     entity::{Entities, EntityAllocator},
     query::{
         FilteredAccess, IterQueryData, QueryData, QueryFilter, QuerySingleError, QueryState,
         ReadOnlyQueryData,
     },
-    resource::{Resource, ResourceEntities, IS_RESOURCE},
+    resource::{Resource, IS_RESOURCE},
     system::{Query, Single, SkipIfAny, SystemAccess, SystemMeta, SystemState},
     world::{unsafe_world_cell::UnsafeWorldCell, DeferredWorld, FromWorld, World},
 };
@@ -501,6 +501,10 @@ unsafe impl<D: QueryData + 'static, F: QueryFilter + 'static> SystemParam for Qu
         unsafe { QueryState::new_unchecked(world) }
     }
 
+    #[expect(
+        clippy::result_large_err,
+        reason = "The error is the conflicting access, which is only built when systems conflict."
+    )]
     fn init_access(
         state: &Self::State,
         _system_meta: &mut SystemMeta,
@@ -951,6 +955,8 @@ unsafe impl<'a, T: Resource> SystemParam for Res<'a, T> {
         let mut filter = FilteredAccess::default();
         filter.add_read(component_id);
         filter.and_with(IS_RESOURCE);
+        // A resource lives on the entity of its component.
+        filter.and_with(IS_COMPONENT);
 
         system_access.try_extend_single(filter).map_err(|access| {
             SystemParamAccessConflict::new::<Self>(access)
@@ -1006,6 +1012,8 @@ unsafe impl<'a, T: Resource<Mutability = Mutable>> SystemParam for ResMut<'a, T>
         let mut filter = FilteredAccess::default();
         filter.add_write(component_id);
         filter.and_with(IS_RESOURCE);
+        // A resource lives on the entity of its component.
+        filter.and_with(IS_COMPONENT);
 
         system_access.try_extend_single(filter).map_err(|access| {
             SystemParamAccessConflict::new::<Self>(access)
@@ -1702,39 +1710,6 @@ unsafe impl<'a> SystemParam for &'a Archetypes {
         _change_tick: Tick,
     ) -> Result<Self::Item<'w, 's>, SystemParamValidationError> {
         Ok(world.archetypes())
-    }
-}
-
-// SAFETY: Only reads World resource entities
-unsafe impl<'a> ReadOnlySystemParam for &'a ResourceEntities {}
-
-// SAFETY: no component value access
-unsafe impl<'a> SystemParam for &'a ResourceEntities {
-    type State = ();
-    type Item<'w, 's> = &'w ResourceEntities;
-    const EXCLUSIVITY: SystemParamExclusivity = SystemParamExclusivity::Never;
-
-    fn init_state(_world: &mut World) -> Self::State {}
-
-    fn init_access(
-        _state: &Self::State,
-        _system_meta: &mut SystemMeta,
-        system_access: &mut SystemAccess,
-    ) -> Result<(), SystemParamAccessConflict> {
-        system_access.try_extend_metadata().map_err(|access| {
-            SystemParamAccessConflict::new::<Self>(access)
-                .with_suggestion_if_exclusive(system_access, "Calling `World::resource_entities()`")
-        })
-    }
-
-    #[inline]
-    unsafe fn get_param<'w, 's>(
-        _state: &'s mut Self::State,
-        _system_meta: &SystemMeta,
-        world: UnsafeWorldCell<'w>,
-        _change_tick: Tick,
-    ) -> Result<Self::Item<'w, 's>, SystemParamValidationError> {
-        Ok(world.resource_entities())
     }
 }
 
@@ -3094,7 +3069,10 @@ mod tests {
     fn res_and_entities() {
         #[derive(Resource)]
         struct A(usize);
-        fn my_system(mut res: ResMut<A>, _: Query<EntityMut>) {
+        fn my_system(
+            mut res: ResMut<A>,
+            _: Query<EntityMut, crate::query::Allow<crate::component::IsComponent>>,
+        ) {
             res.0 += 1;
         }
         assert_is_system(my_system);
@@ -3798,7 +3776,6 @@ mod tests {
             assert_exclusivity::<NonSend<'static, usize>>(Never);
             assert_exclusivity::<NonSendMut<'static, usize>>(Never);
             assert_exclusivity::<&'static Archetypes>(Never);
-            assert_exclusivity::<&'static ResourceEntities>(Never);
             assert_exclusivity::<&'static Components>(Never);
             assert_exclusivity::<&'static Entities>(Never);
             assert_exclusivity::<&'static EntityAllocator>(Never);

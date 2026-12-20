@@ -3,7 +3,6 @@ use core::any::TypeId;
 use crate::reflect_utils::clone_reflect_value;
 use crate::{DynamicWorld, WorldInstanceSpawnError};
 use bevy_asset::Asset;
-use bevy_ecs::resource::IS_RESOURCE;
 use bevy_ecs::{
     component::ComponentCloneBehavior,
     entity::{Entity, EntityHashMap, SceneEntityMapper},
@@ -12,6 +11,7 @@ use bevy_ecs::{
     relationship::RelationshipHookMode,
     world::World,
 };
+use bevy_ecs::{component::IS_COMPONENT, resource::IS_RESOURCE};
 use bevy_reflect::{TypePath, TypeRegistry};
 
 /// A composition of [`World`] objects.
@@ -75,7 +75,7 @@ impl WorldAsset {
             .get_id(TypeId::of::<DefaultQueryFilters>());
 
         // Resources archetype
-        for (component_id, source_entity) in self.world.resource_entities().iter() {
+        for (component_id, source_entity) in self.world.resource_ids().map(|id| (id, id.entity())) {
             if Some(component_id) == self_dqf_id {
                 continue;
             }
@@ -113,12 +113,12 @@ impl WorldAsset {
                 .expect("ReflectComponent is depended on ReflectResource");
 
             // check if the resource already exists in the other world, if not spawn it
-            let destination_entity =
-                if let Some(entity) = world.resource_entities().get(component_id) {
-                    entity
-                } else {
-                    world.spawn_empty().id()
-                };
+            let destination_entity = if let Some(entity) = world.resource_entity_by_id(component_id)
+            {
+                entity
+            } else {
+                world.spawn_empty().id()
+            };
 
             reflect_component.copy(
                 &self.world,
@@ -131,8 +131,9 @@ impl WorldAsset {
 
         // Ensure that all source world entities have been allocated in the destination
         // world before handling components that may contain references that need mapping.
+        // Resources are handled above, and component entities belong to the source world.
         for archetype in self.world.archetypes().iter() {
-            if archetype.contains(IS_RESOURCE) {
+            if archetype.contains(IS_RESOURCE) || archetype.contains(IS_COMPONENT) {
                 continue;
             }
             for scene_entity in archetype.entities() {
@@ -143,7 +144,7 @@ impl WorldAsset {
         }
 
         for archetype in self.world.archetypes().iter() {
-            if archetype.contains(IS_RESOURCE) {
+            if archetype.contains(IS_RESOURCE) || archetype.contains(IS_COMPONENT) {
                 continue;
             }
             for scene_entity in archetype.entities() {

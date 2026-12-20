@@ -10,7 +10,7 @@ use bevy_ecs::storage::TableId;
 use bevy_ecs::{
     archetype::Archetype,
     change_detection::Tick,
-    component::ComponentId,
+    component::{ComponentId, IS_COMPONENT},
     prelude::{Entity, Resource, World},
     query::{FilteredAccess, FilteredAccessSet, QueryData, QueryFilter, ReadFetch, WorldQuery},
     resource::IS_RESOURCE,
@@ -261,6 +261,8 @@ unsafe impl<A: AsAssetId> WorldQuery for AssetChanged<A> {
         let mut filter = FilteredAccess::default();
         filter.add_read(state.resource_id);
         filter.and_with(IS_RESOURCE);
+        // A resource lives on the entity of its component.
+        filter.and_with(IS_COMPONENT);
 
         component_access_set.try_add(filter)?;
         Ok(())
@@ -368,7 +370,14 @@ mod tests {
 
         fn system(
             _: Query<&Foo, AssetChanged<MyComponent>>,
-            _: Query<&mut AssetChanges<MyAsset>, bevy_ecs::query::Without<Foo>>,
+            // Resource entities are component entities, which queries skip unless allowed.
+            _: Query<
+                &mut AssetChanges<MyAsset>,
+                (
+                    bevy_ecs::query::Without<Foo>,
+                    bevy_ecs::query::Allow<bevy_ecs::component::IsComponent>,
+                ),
+            >,
         ) {
         }
         assert_is_system(system);

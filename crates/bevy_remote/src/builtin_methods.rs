@@ -1651,11 +1651,11 @@ pub fn process_remote_list_components_watching_request(
 
     for (component_id, events) in world.removed_components().iter() {
         let cursor = removal_cursors
-            .entry(*component_id)
+            .entry(component_id)
             .or_insert_with(|| events.get_cursor());
         for event in cursor.read(events) {
             if Entity::from(event.clone()) == entity {
-                let Some(component_info) = world.components().get_info(*component_id) else {
+                let Some(component_info) = world.components().get_info(component_id) else {
                     continue;
                 };
                 response.removed.push(component_info.name().to_string());
@@ -2311,8 +2311,7 @@ fn get_resource_entity_pair(
         .get_id(type_id)
         .ok_or(anyhow!("Resource not registered: `{}`", resource_path))?;
     let entity = world
-        .resource_entities()
-        .get(component_id)
+        .resource_entity_by_id(component_id)
         .ok_or(anyhow!("Resource entity does not exist."))?;
     Ok((entity, component_id))
 }

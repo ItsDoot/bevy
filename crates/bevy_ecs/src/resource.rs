@@ -1,19 +1,17 @@
 //! Resources are unique, singleton-like data types that can be accessed from systems and stored in the [`World`](crate::world::World).
 
+use alloc::vec::Vec;
 use log::warn;
 
 use crate::{
     component::{Component, ComponentId},
-    entity::Entity,
     lifecycle::HookContext,
-    storage::SparseArray,
     world::DeferredWorld,
 };
 #[cfg(feature = "bevy_reflect")]
 use {crate::reflect::ReflectComponent, bevy_reflect::Reflect};
 // The derive macro for the `Resource` trait
 pub use bevy_ecs_macros::Resource;
-use bevy_platform::cell::SyncUnsafeCell;
 
 /// A type that can be inserted into a [`World`] as a singleton.
 ///
@@ -86,127 +84,56 @@ use bevy_platform::cell::SyncUnsafeCell;
 )]
 pub trait Resource: Component {}
 
-/// A cache that links each `ComponentId` from a resource to the corresponding entity.
-#[derive(Default)]
-pub struct ResourceEntities(SyncUnsafeCell<SparseArray<ComponentId, Entity>>);
-
-impl ResourceEntities {
-    /// Returns an iterator over all registered resource components and their corresponding entity.
-    ///
-    /// This must scan the entire array of components to find non-empty values,
-    /// which may be slow even if there are few resources.
-    #[inline]
-    pub fn iter(&self) -> impl Iterator<Item = (ComponentId, Entity)> {
-        self.deref().iter().map(|(id, entity)| (id, *entity))
-    }
-
-    /// Returns the entity for the given resource component, or `None` if there is no entity.
-    #[inline]
-    pub fn get(&self, id: ComponentId) -> Option<Entity> {
-        self.deref().get(id).copied()
-    }
-
-    #[inline]
-    fn deref(&self) -> &SparseArray<ComponentId, Entity> {
-        // SAFETY: There are no other mutable references to the map.
-        // The underlying `SyncUnsafeCell` is never exposed outside this module,
-        // so mutable references are only created by the resource hooks.
-        // We only expose `&ResourceCache` to code with access to a resource (such as `&World`),
-        // and that would conflict with the `DeferredWorld` passed to the resource hook.
-        unsafe { &*self.0.get() }
-    }
-}
-
-/// A marker component for entities that have a Resource component.
+/// A marker component for the entity of a resource.
+///
+/// A resource `R` is stored as component `R` on the entity of its own [`ComponentId`]
+/// (see [`ComponentId::entity`]). Every resource requires this marker, so the entity gains
+/// it when the resource is first inserted, and keeps it when the resource is removed.
+///
+/// Inserting a resource on any other entity is an error: the resource and this marker are
+/// removed again, and a warning is logged.
 #[cfg_attr(feature = "bevy_reflect", derive(Reflect), reflect(Component, Debug))]
-#[derive(Component, Debug)]
-#[component(on_insert, on_discard, on_despawn)]
-pub struct IsResource(ComponentId);
+#[derive(Component, Debug, Default, Clone, Copy)]
+#[component(on_insert)]
+pub struct IsResource;
 
 impl IsResource {
-    /// Creates a new instance with the given `component_id`
-    pub fn new(component_id: ComponentId) -> Self {
-        Self(component_id)
-    }
-
-    /// The [`ComponentId`] of the resource component (the _actual_ resource value component, not the [`IsResource`] component).
-    pub fn resource_component_id(&self) -> ComponentId {
-        self.0
-    }
-
     pub(crate) fn on_insert(mut world: DeferredWorld, context: HookContext) {
-        let resource_component_id = world
-            .entity(context.entity)
-            .get::<Self>()
-            .unwrap()
-            .resource_component_id();
-
-        if let Some(original_entity) = world.resource_entities.get(resource_component_id) {
-            if !world.entities().contains(original_entity) {
-                let name = world
-                    .components()
-                    .get_name(resource_component_id)
-                    .expect("resource is registered");
-                panic!(
-                    "Resource entity {} of {} has been despawned, when it's not supposed to be.",
-                    original_entity, name
-                );
-            }
-
-            if original_entity != context.entity {
-                // the resource already exists and the new one should be removed
-                world
-                    .commands()
-                    .entity(context.entity)
-                    .remove_by_id(resource_component_id);
-                world
-                    .commands()
-                    .entity(context.entity)
-                    .remove_by_id(context.component_id);
-                let name = world
-                    .components()
-                    .get_name(resource_component_id)
-                    .expect("resource is registered");
-                warn!("Tried inserting the resource {} while one already exists. \
-                Resources are unique components stored on a single entity. \
-                Inserting on a different entity, when one already exists, causes the new value to be removed.", name);
-            }
-        } else {
-            // SAFETY: We have exclusive world access (as long as we don't make structural changes).
-            let cache = unsafe { world.as_unsafe_world_cell().resource_entities() };
-            // SAFETY: There are no shared references to the map.
-            // We only expose `&ResourceCache` to code with access to a resource (such as `&World`),
-            // and that would conflict with the `DeferredWorld` passed to the resource hook.
-            unsafe { &mut *cache.0.get() }.insert(resource_component_id, context.entity);
-        }
-    }
-
-    pub(crate) fn on_discard(mut world: DeferredWorld, context: HookContext) {
-        let resource_component_id = world
-            .entity(context.entity)
-            .get::<Self>()
-            .unwrap()
-            .resource_component_id();
-
-        if let Some(resource_entity) = world.resource_entities.get(resource_component_id)
-            && resource_entity == context.entity
+        let entity = world.entity(context.entity);
+        let components = world.components();
+        // A resource lives on the entity of its own component id.
+        if components
+            .id_of(context.entity)
+            .is_some_and(|id| entity.contains_id(id))
         {
-            // SAFETY: We have exclusive world access (as long as we don't make structural changes).
-            let cache = unsafe { world.as_unsafe_world_cell().resource_entities() };
-            // SAFETY: There are no shared references to the map.
-            // We only expose `&ResourceCache` to code with access to a resource (such as `&World`),
-            // and that would conflict with the `DeferredWorld` passed to the resource hook.
-            unsafe { &mut *cache.0.get() }.remove(resource_component_id);
-
-            world
-                .commands()
-                .entity(context.entity)
-                .remove_by_id(resource_component_id);
+            return;
         }
-    }
 
-    pub(crate) fn on_despawn(_world: DeferredWorld, _context: HookContext) {
-        warn!("Resource entities are not supposed to be despawned.");
+        let resource_ids: Vec<ComponentId> = entity
+            .archetype()
+            .iter_components()
+            .filter(|&id| {
+                id != IS_RESOURCE
+                    && components
+                        .get_required_components(id)
+                        .is_some_and(|required| required.all.contains_key(&IS_RESOURCE))
+            })
+            .collect();
+        for &id in &resource_ids {
+            let name = components.get_name(id).expect("resource is registered");
+            warn!(
+                "Tried inserting the resource {name} on entity {}. \
+                Resources are stored on the entity of their component id, \
+                so the value on this entity is removed.",
+                context.entity
+            );
+        }
+        let mut commands = world.commands();
+        let mut entity_commands = commands.entity(context.entity);
+        for id in resource_ids {
+            entity_commands.remove_by_id(id);
+        }
+        entity_commands.remove_by_id(context.component_id);
     }
 }
 
@@ -218,21 +145,19 @@ mod tests {
 
     use crate::{
         change_detection::MaybeLocation,
-        component::Components,
-        entity::Entity,
+        component::{Components, IsComponent},
         lifecycle::HookContext,
-        prelude::{EntityRef, Query, SystemParamBuilder},
+        prelude::{Allow, EntityRef, Query, SystemParamBuilder},
         ptr::OwningPtr,
-        resource::{IsResource, Resource, ResourceEntities},
+        resource::{IsResource, Resource},
         system::{ParamBuilder, QueryParamBuilder, RunSystemOnce},
         world::{DeferredWorld, FilteredEntityRef, World},
     };
-    use alloc::vec::Vec;
     use bevy_ecs_macros::Component;
     use bevy_platform::prelude::String;
 
     #[test]
-    fn unique_resource_entities() {
+    fn resources_live_on_their_component_entity() {
         #[derive(Default, Resource)]
         struct TestResource1;
 
@@ -245,42 +170,35 @@ mod tests {
         struct TestResource3(u8);
 
         let mut world = World::new();
-        let start = world.entities().count_spawned();
-        let id1 = world.init_resource::<TestResource1>();
-        assert_eq!(world.entities().count_spawned(), start + 1);
-        world.insert_resource(TestResource2(String::from("Foo")));
-        assert_eq!(world.entities().count_spawned(), start + 2);
-        // like component registration, which just makes it known to the world that a component exists,
-        // registering a resource should not spawn an entity.
+        // Registering a component spawns its component entity, so register before counting.
+        world.register_component::<TestResource1>();
+        world.register_component::<TestResource2>();
         let id3 = world.register_component::<TestResource3>();
-        assert_eq!(world.entities().count_spawned(), start + 2);
+        let start = world.entities().count_spawned();
+
+        // Inserting a resource never spawns: the value goes on the component entity.
+        let id1 = world.init_resource::<TestResource1>();
+        world.insert_resource(TestResource2(String::from("Foo")));
         OwningPtr::make(20_u8, |ptr| {
             // SAFETY: id was just initialized and corresponds to a resource.
             unsafe {
                 world.insert_resource_by_id(id3, ptr, MaybeLocation::caller());
             }
         });
-        assert_eq!(world.entities().count_spawned(), start + 3);
-        let e3 = world.resource_entities().get(id3).unwrap();
+        assert_eq!(world.entities().count_spawned(), start);
+        assert_eq!(world.resource_entity_by_id(id1), Some(id1.entity()));
+        assert_eq!(world.resource_entity_by_id(id3), Some(id3.entity()));
+
+        // Removing a resource keeps its entity.
         assert!(world.remove_resource_by_id(id3));
-        // the entity is stable: removing the resource should only remove the component from the entity, not despawn the entity
-        assert_eq!(world.entities().count_spawned(), start + 3);
-        OwningPtr::make(20_u8, |ptr| {
-            // SAFETY: id was just initialized and corresponds to a resource.
-            unsafe {
-                world.insert_resource_by_id(id3, ptr, MaybeLocation::caller());
-            }
-        });
-        assert_eq!(e3, world.resource_entities().get(id3).unwrap());
-        // again, the entity is stable: see previous explanation
-        let e1 = world.resource_entities().get(id1).unwrap();
+        assert_eq!(world.entities().count_spawned(), start);
+        assert!(world.entities().contains_spawned(id3.entity()));
+        assert!(!world.contains_resource_by_id(id3));
+
         world.remove_resource::<TestResource1>();
-        assert_eq!(world.entities().count_spawned(), start + 3);
         world.init_resource::<TestResource1>();
-        assert_eq!(e1, world.resource_entities().get(id1).unwrap());
-        // make sure that trying to add a resource twice results, doesn't change the entity count
-        world.insert_resource(TestResource2(String::from("Bar")));
-        assert_eq!(world.entities().count_spawned(), start + 3);
+        assert_eq!(world.resource_entity_by_id(id1), Some(id1.entity()));
+        assert_eq!(world.entities().count_spawned(), start);
     }
 
     #[test]
@@ -290,48 +208,22 @@ mod tests {
 
         let mut world = World::new();
         let id = world.init_resource::<TestResource>();
+        assert!(world.get_resource::<TestResource>().is_some());
+        assert!(world.entity(id.entity()).contains::<IsResource>());
 
+        // Without the marker the value is not a resource.
+        world.entity_mut(id.entity()).remove::<IsResource>();
+        assert!(world.get_resource::<TestResource>().is_none());
+        world.insert_resource(TestResource);
         assert!(world.get_resource::<TestResource>().is_some());
 
-        let mut query = world.query::<(Entity, &TestResource, &IsResource)>();
-        let first_entity = {
-            let resources = query.iter(&world).collect::<Vec<_>>();
-            assert_eq!(resources.len(), 1);
-            let (entity, _test_resource, is_resource) = resources[0];
-            assert_eq!(is_resource.resource_component_id(), id);
-            entity
-        };
-
-        // Removing IsResource should invalidate the current TestResource entity
-        // This uses commands because IsResource's despawn-on-removal invalidates the EntityWorldMut and panics
-        world.entity_mut(first_entity).remove::<IsResource>();
-        assert!(world.get_resource::<TestResource>().is_none());
-
-        assert!(
-            !world.entity(first_entity).contains::<TestResource>(),
-            "Removing IsResource should also remove the Resource component it corresponds to"
-        );
-
-        world.init_resource::<TestResource>();
-        let second_entity = {
-            let resources = query.iter(&world).collect::<Vec<_>>();
-            assert_eq!(resources.len(), 1);
-            let (entity, _test_resource, is_resource) = resources[0];
-            assert_eq!(is_resource.resource_component_id(), id);
-            entity
-        };
-
-        assert_ne!(
-            first_entity, second_entity,
-            "The first resource entity was invalidated, so the second initialization should be new"
-        );
-
-        let id = world.spawn(TestResource).id();
-        // This spawned resource conflicts with the canonical resource, so it was cleaned up.
-        assert!(world.entity(id).get::<TestResource>().is_none());
-        assert!(world.entity(id).get::<IsResource>().is_none());
-        assert!(world.entity(second_entity).get::<TestResource>().is_some());
-        assert!(world.entity(second_entity).get::<IsResource>().is_some());
+        // A resource on any other entity is removed again.
+        let other = world.spawn(TestResource).id();
+        world.flush();
+        assert!(world.entity(other).get::<TestResource>().is_none());
+        assert!(world.entity(other).get::<IsResource>().is_none());
+        assert!(world.entity(id.entity()).get::<TestResource>().is_some());
+        assert!(world.entity(id.entity()).get::<IsResource>().is_some());
     }
 
     #[test]
@@ -368,7 +260,7 @@ mod tests {
 
         assert_eq!(
             world
-                .query::<(&TestResource, &RequiredComponent)>()
+                .query_filtered::<(&TestResource, &RequiredComponent), Allow<IsComponent>>()
                 .iter(&world)
                 .count(),
             1
@@ -393,27 +285,20 @@ mod tests {
             QueryParamBuilder::new(|builder| {
                 builder.data::<EntityRef>();
                 builder.with::<IsResource>();
+                builder.with::<IsComponent>();
                 builder.or(|builder| {
                     builder.with::<ResA>();
                     builder.with::<ResB>();
                 });
             }),
             ParamBuilder,
-            ParamBuilder,
         )
             .build_state(&mut world)
             .build_system(resource_system);
 
-        fn resource_system(
-            query: Query<FilteredEntityRef>,
-            resource_entities: &ResourceEntities,
-            components: &Components,
-        ) {
-            let component_id_a = components.get_id(TypeId::of::<ResA>()).unwrap();
-            let component_id_b = components.get_id(TypeId::of::<ResB>()).unwrap();
-
-            let entity_a = resource_entities.get(component_id_a).unwrap();
-            let entity_b = resource_entities.get(component_id_b).unwrap();
+        fn resource_system(query: Query<FilteredEntityRef>, components: &Components) {
+            let entity_a = components.get_id(TypeId::of::<ResA>()).unwrap().entity();
+            let entity_b = components.get_id(TypeId::of::<ResB>()).unwrap().entity();
 
             let entity_ref_a: FilteredEntityRef = query.get(entity_a).unwrap();
             assert_eq!(entity_ref_a.get::<ResA>().unwrap().0, 12);

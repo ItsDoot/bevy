@@ -97,7 +97,7 @@
 //! [`Query` performance]: crate::prelude::Query#performance
 
 use crate::{
-    component::{ComponentId, Components, StorageType},
+    component::{ComponentId, Components, StorageType, IS_COMPONENT},
     query::FilteredAccess,
     world::{FromWorld, World},
 };
@@ -183,6 +183,7 @@ impl FromWorld for DefaultQueryFilters {
         let mut filters = DefaultQueryFilters::empty();
         let disabled_component_id = world.register_component::<Disabled>();
         filters.register_disabling_component(disabled_component_id);
+        filters.register_disabling_component(IS_COMPONENT);
         filters
     }
 }
@@ -245,7 +246,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        component::ComponentIds,
+        component::TestComponentIds,
         prelude::{EntityMut, EntityRef, World},
         query::{Has, With},
     };
@@ -253,7 +254,7 @@ mod tests {
 
     #[test]
     fn filters_modify_access() {
-        let mut ids = ComponentIds::default();
+        let mut ids = TestComponentIds::default();
         let id_1 = ids.next_mut();
         let id_2 = ids.next_mut();
         let id_4 = ids.next_mut();

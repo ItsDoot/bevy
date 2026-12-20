@@ -1,7 +1,7 @@
 use crate::{
-    archetype::{Archetype, ArchetypeGeneration, ArchetypeId},
+    archetype::{Archetype, ArchetypeFlags, ArchetypeGeneration, ArchetypeId},
     change_detection::Tick,
-    component::ComponentId,
+    component::{ComponentId, DeleteLock},
     entity::{Entity, EntityEquivalent, EntitySet, UniqueEntityArray},
     entity_disabling::DefaultQueryFilters,
     prelude::FromWorld,
@@ -95,6 +95,8 @@ pub struct QueryState<D: QueryData, F: QueryFilter = ()> {
     /// the access for a read-only query may include accesses for the original mutable version,
     /// but the `Query` does not have exclusive access to those components.
     pub(crate) component_access: FilteredAccess,
+    /// Keeps the components that this query accesses by id from being unregistered.
+    delete_lock: DeleteLock,
     // NOTE: we maintain both a bitset and a vec because iterating the vec is faster
     pub(super) matched_storage_ids: Vec<StorageId>,
     // Represents whether this query iteration is dense or not. When this is true
@@ -137,6 +139,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             matched_tables,
             matched_archetypes,
             component_access,
+            delete_lock,
             matched_storage_ids,
             is_dense,
             fetch_state,
@@ -151,6 +154,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             matched_tables,
             matched_archetypes,
             component_access,
+            delete_lock,
             matched_storage_ids,
             is_dense,
             fetch_state,
@@ -235,6 +239,10 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// Adds all access from this query and any nested queries to the `component_access_set`.
     /// Panics if the access from this query and any nested queries conflict with each other
     /// or with any previous access.
+    #[expect(
+        clippy::result_large_err,
+        reason = "The error is the conflicting access, which is only built when systems conflict."
+    )]
     pub fn init_access(
         &self,
         component_access_set: &mut FilteredAccessSet,
@@ -314,6 +322,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             is_dense,
             fetch_state,
             filter_state,
+            delete_lock: DeleteLock::new(world.components(), &component_access),
             component_access,
             matched_tables: Default::default(),
             matched_archetypes: Default::default(),
@@ -357,6 +366,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             is_dense,
             fetch_state,
             filter_state,
+            delete_lock: DeleteLock::new(builder.world().components(), &component_access),
             component_access,
             matched_tables: Default::default(),
             matched_archetypes: Default::default(),
@@ -691,6 +701,9 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// # Safety
     /// `archetype` must be from the `World` this state was initialized from.
     pub unsafe fn new_archetype(&mut self, archetype: &Archetype) {
+        if archetype.flags().contains(ArchetypeFlags::DEAD) {
+            return;
+        }
         if D::matches_component_set(&self.fetch_state, &|id| archetype.contains(id))
             && F::matches_component_set(&self.filter_state, &|id| archetype.contains(id))
             && self.matches_component_set(&|id| archetype.contains(id))
@@ -806,6 +819,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             is_dense,
             fetch_state,
             filter_state,
+            delete_lock: DeleteLock::new(world.components(), &self_access),
             component_access: self_access,
             matched_tables: self.matched_tables.clone(),
             matched_archetypes: self.matched_archetypes.clone(),
@@ -954,6 +968,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             is_dense,
             fetch_state: new_fetch_state,
             filter_state: new_filter_state,
+            delete_lock: DeleteLock::new(world.components(), &joined_component_access),
             component_access: joined_component_access,
             matched_tables,
             matched_archetypes,

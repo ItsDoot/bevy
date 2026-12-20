@@ -439,7 +439,7 @@ fn resources_to_toml(
             continue;
         };
 
-        let Some(res_entity) = world.resource_entities().get(component_id) else {
+        let Some(res_entity) = world.resource_entity_by_id(component_id) else {
             continue;
         };
         let res_entity_ref = world.entity(res_entity);
@@ -583,7 +583,7 @@ fn apply_settings_to_world(
 
         let reflect_component = ty.data::<ReflectComponent>().unwrap();
         let component_id = world.components().get_id(*tid);
-        let res_entity = component_id.and_then(|cid| world.resource_entities().get(cid));
+        let res_entity = component_id.and_then(|cid| world.resource_entity_by_id(cid));
 
         if let Some(res_entity) = res_entity {
             // Resource already exists, so apply toml properties to it.
@@ -610,7 +610,9 @@ fn apply_settings_to_world(
             // The resource does not exist, so create a default.
             let reflect_default = ty.data::<ReflectDefault>().unwrap();
             let mut default_value = reflect_default.default();
-            let mut res_entity = world.spawn_empty();
+            // A resource lives on the entity of its component id.
+            let component_id = reflect_component.register_component(world);
+            let mut res_entity = world.entity_mut(component_id.entity());
 
             if let Some(toml) = toml
                 && let Some(value) = toml.get(settings_group)

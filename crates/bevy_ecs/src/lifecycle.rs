@@ -53,14 +53,13 @@
 use crate::{
     bundle::Bundle,
     change_detection::{MaybeLocation, Tick},
-    component::{Component, ComponentId, ComponentIdFor},
+    component::{Component, ComponentId, ComponentIdFor, DenseComponentMap},
     entity::Entity,
     event::{EntityComponentsTrigger, EntityEvent, EventKey, EventPattern},
     message::{
         Message, MessageCursor, MessageId, MessageIterator, MessageIteratorWithId, Messages,
     },
     relationship::RelationshipHookMode,
-    storage::SparseSet,
     system::{
         Local, ReadOnlySystemParam, SystemAccess, SystemMeta, SystemParam,
         SystemParamAccessConflict, SystemParamExclusivity, SystemParamValidationError,
@@ -510,10 +509,15 @@ impl<T: Component> DerefMut for RemovedComponentReader<T> {
 /// Stores the [`RemovedComponents`] event buffers for all types of component in a given [`World`].
 #[derive(Default, Debug)]
 pub struct RemovedComponentMessages {
-    event_sets: SparseSet<ComponentId, Messages<RemovedComponentEntity>>,
+    event_sets: DenseComponentMap<Messages<RemovedComponentEntity>>,
 }
 
 impl RemovedComponentMessages {
+    /// Drops the removal messages of the unregistered component `id`.
+    pub(crate) fn remove(&mut self, id: ComponentId) {
+        self.event_sets.remove(id);
+    }
+
     /// Creates an empty storage buffer for component removal messages.
     pub fn new() -> Self {
         Self::default()
@@ -528,7 +532,7 @@ impl RemovedComponentMessages {
     }
 
     /// Returns an iterator over components and their entity messages.
-    pub fn iter(&self) -> impl Iterator<Item = (&ComponentId, &Messages<RemovedComponentEntity>)> {
+    pub fn iter(&self) -> impl Iterator<Item = (ComponentId, &Messages<RemovedComponentEntity>)> {
         self.event_sets.iter()
     }
 

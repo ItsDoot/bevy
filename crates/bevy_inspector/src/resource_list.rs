@@ -234,8 +234,8 @@ pub fn sync_resource_list(world: &mut World) {
         .contains(&InspectorSource::Local);
     let resources: HashMap<Entity, ComponentId> = if local {
         world
-            .resource_entities()
-            .iter()
+            .resource_ids()
+            .map(|id| (id, id.entity()))
             .filter(|(id, entity)| {
                 world
                     .get_entity(*entity)
@@ -523,7 +523,7 @@ mod tests {
 
     fn resource_entity<R: Resource>(app: &App) -> Entity {
         let id = app.world().component_id::<R>().unwrap();
-        app.world().resource_entities().get(id).unwrap()
+        app.world().resource_entity_by_id(id).unwrap()
     }
 
     fn rows(app: &App, list: Entity) -> Vec<(Entity, Entity)> {

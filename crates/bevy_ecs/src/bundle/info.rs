@@ -421,6 +421,22 @@ impl Bundles {
         self.bundle_infos.iter()
     }
 
+    /// Forgets the cached dynamic bundles that contain the unregistered component `id`,
+    /// so that no later lookup by id finds them.
+    pub(crate) fn forget_component(&mut self, id: ComponentId) {
+        if let Some(bundle_id) = self.dynamic_component_bundle_ids.remove(&id) {
+            self.dynamic_component_storages.remove(&bundle_id);
+        }
+        let storages = &mut self.dynamic_bundle_storages;
+        self.dynamic_bundle_ids.retain(|ids, bundle_id| {
+            let keep = !ids.contains(&id);
+            if !keep {
+                storages.remove(bundle_id);
+            }
+            keep
+        });
+    }
+
     /// Gets the metadata associated with a specific type of bundle.
     /// Returns `None` if the bundle is not registered with the world.
     #[inline]

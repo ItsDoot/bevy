@@ -2988,12 +2988,16 @@ mod tests {
     fn despawn_on_failed_spawn() {
         let mut app = test_app();
         let world = app.world_mut();
-        let current_entities = world.entities().len();
+        // Count with a query, which skips component entities: spawning the scene may register components.
+        let current_entities = world.query::<Entity>().iter(world).count();
         let result = world.spawn_scene(bsn! {
            Fail
         });
         assert!(result.is_err());
-        assert_eq!(current_entities, world.entities().len());
+        assert_eq!(
+            current_entities,
+            world.query::<Entity>().iter(world).count()
+        );
     }
 
     fn run_app_until(app: &mut App, mut predicate: impl FnMut() -> bool) {

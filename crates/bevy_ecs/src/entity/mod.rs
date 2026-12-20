@@ -784,9 +784,29 @@ pub struct EntityAllocator {
 }
 
 impl EntityAllocator {
-    /// Restarts the allocator.
-    pub(crate) fn restart(&mut self) {
-        self.inner = remote_allocator::Allocator::new();
+    /// Restarts the allocator, forgetting every entity it gave out except the component ids.
+    ///
+    /// Low component ids stay allocated. Fresh indices start at `next_fresh`, or at
+    /// [`LOW_COMPONENT_IDS`](crate::component::LOW_COMPONENT_IDS) if that is larger, so the
+    /// caller can keep the indices of other component ids from being given out again.
+    pub(crate) fn restart(&mut self, next_fresh: u32) {
+        self.inner = self.inner.restarted(next_fresh);
+    }
+
+    /// Allocates an [`Entity`] for a new component id.
+    ///
+    /// This takes an index in the low range while any remain (see
+    /// [`LOW_COMPONENT_IDS`](crate::component::LOW_COMPONENT_IDS)), and otherwise allocates
+    /// a normal entity, as [`alloc`](Self::alloc) does. Low indices are never freed.
+    #[inline]
+    pub(crate) fn alloc_component_id(&self) -> Entity {
+        self.inner.alloc_component_id()
+    }
+
+    /// Marks every low index below `index` as allocated, so that
+    /// [`alloc_component_id`](Self::alloc_component_id) does not give them out.
+    pub(crate) fn reserve_low_until(&mut self, index: u32) {
+        self.inner.reserve_low_until(index);
     }
 
     /// Builds a new remote allocator that hooks into this [`EntityAllocator`].
@@ -1038,6 +1058,17 @@ impl Entities {
         self.ensure_index_index_is_valid(index);
         // SAFETY: We just did `ensure_index`
         unsafe { self.update_existing_location(index, location) }
+    }
+
+    /// Sets the generation of `entity`'s index to `entity`'s generation, so that `entity` is valid.
+    ///
+    /// This is used to restore component ids after [`Self::clear`].
+    /// The index must not be spawned.
+    pub(crate) fn restore_generation(&mut self, entity: Entity) {
+        self.ensure_index_index_is_valid(entity.index());
+        let meta = &mut self.meta[entity.index_u32() as usize];
+        debug_assert!(meta.location.is_none());
+        meta.generation = entity.generation();
     }
 
     /// Ensures the index is within the bounds of [`Self::meta`], expanding it if necessary.

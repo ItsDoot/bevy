@@ -4,7 +4,7 @@ use crate::{
         Bundle, BundleFromComponents, BundleInserter, BundleRemover, DynamicBundle, InsertMode,
     },
     change_detection::{ComponentTicks, MaybeLocation, MutUntyped, Tick},
-    component::{Component, ComponentId, Components, Mutable, StorageType},
+    component::{Component, ComponentId, Components, Mutable, StorageType, LOW_COMPONENT_IDS},
     entity::{Entity, EntityCloner, EntityClonerBuilder, EntityLocation, OptIn, OptOut},
     event::{EntityEvent, EventTriggerState},
     observer::IntoEntityObserver,
@@ -13,7 +13,7 @@ use crate::{
         SingleEntityQueryData,
     },
     relationship::RelationshipHookMode,
-    resource::{Resource, ResourceEntities},
+    resource::Resource,
     storage::{SparseSets, Table},
     system::EntityCommands,
     template::{SceneEntityReferences, Template, TemplateContext},
@@ -745,13 +745,6 @@ impl<'w> EntityWorldMut<'w> {
                 f(&mut this, res)
             })
         })
-    }
-
-    /// Retrieves this world's [`ResourceEntities`].
-    #[inline]
-    #[track_caller]
-    pub fn resource_entities(&self) -> &ResourceEntities {
-        self.world.resource_entities()
     }
 
     /// Retrieves the [`Entity`] associated with the resource of type `R`, if it exists.
@@ -1876,7 +1869,10 @@ impl<'w> EntityWorldMut<'w> {
 
     pub(crate) fn despawn_with_caller(mut self, caller: MaybeLocation) {
         self.despawn_no_free_with_caller(caller);
-        if let Ok(None) = self.world.entities.get(self.entity) {
+        // Low indices belong to component ids, which are never reused.
+        if let Ok(None) = self.world.entities.get(self.entity)
+            && self.entity.index_u32() >= LOW_COMPONENT_IDS
+        {
             self.world.entity_allocator.free(self.entity);
         }
 

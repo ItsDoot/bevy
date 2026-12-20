@@ -1060,6 +1060,8 @@ mod tests {
         let exclusive_system_id = world.register_system(|world: &mut World| {
             world.spawn_empty();
         });
+        // Spawn the entities of the components registered so far.
+        world.flush();
         let entity_count = world.entities.count_spawned();
         let _ = world.run_system(exclusive_system_id);
         assert_eq!(world.entities.count_spawned(), entity_count + 1);

@@ -1191,7 +1191,7 @@ fn select_resource(app: &mut App, tuning: Tuning) {
     app.world_mut().spawn((InspectorUi, InspectorDetailsBody));
     app.insert_resource(tuning);
     let id = app.world().component_id::<Tuning>().unwrap();
-    let entity = app.world().resource_entities().get(id).unwrap();
+    let entity = app.world().resource_entity_by_id(id).unwrap();
     select(
         app,
         Some(InspectableEntity::new(entity, InspectorSource::Local)),
