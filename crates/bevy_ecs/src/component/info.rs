@@ -18,13 +18,15 @@ use crate::{
         Component, ComponentCloneBehavior, ComponentMutability, QueuedComponents,
         RequiredComponents, StorageType,
     },
-    entity::Entity,
+    entity::{Entity, EntityHashMap},
     lifecycle::ComponentHooks,
     relationship::{
-        MaybeRelationshipAccessor, RelationshipAccessor, RelationshipAccessorInitializer,
+        Fragmentation, MaybeRelationshipAccessor, RelationshipAccessor,
+        RelationshipAccessorInitializer,
     },
-    storage::SparseSetIndex,
+    storage::{SparseSetIndex, SPARSE_OVERFLOW_THRESHOLD},
 };
+use bevy_platform::collections::HashMap;
 
 /// Stores metadata for a type of component or resource stored in a specific [`World`](crate::world::World).
 #[derive(Debug, Clone)]
@@ -199,6 +201,32 @@ impl ComponentId {
     pub fn index(self) -> usize {
         self.0
     }
+
+    /// The bit set in the index of every pair id.
+    const PAIR_FLAG: usize = SPARSE_OVERFLOW_THRESHOLD;
+
+    /// Returns `true` if this id identifies a (relationship, target) pair of a
+    /// [fragmenting](crate::relationship::Fragmentation) relationship, rather than a component type.
+    ///
+    /// Pair ids are created when an entity first relates to a target through a fragmenting
+    /// relationship, and are released (and later reused) once the target is despawned and no
+    /// entity relates to it anymore. A pair id shares the [`ComponentInfo`] of its relationship,
+    /// and appears in the components of archetypes and tables in place of the relationship's own id.
+    /// Use [`Components::get_pair`] to find its relationship and target.
+    #[inline]
+    pub const fn is_pair(self) -> bool {
+        self.0 & Self::PAIR_FLAG != 0
+    }
+
+    #[inline]
+    const fn from_pair_slot(slot: usize) -> Self {
+        ComponentId(slot | Self::PAIR_FLAG)
+    }
+
+    #[inline]
+    const fn pair_slot(self) -> usize {
+        self.0 & !Self::PAIR_FLAG
+    }
 }
 
 impl SparseSetIndex for ComponentId {
@@ -273,6 +301,17 @@ impl ComponentDescriptor {
             "Summary ticks are only supported for table components"
         );
 
+        let relationship_accessor = T::relationship_accessor().map(|v| v.initializer);
+        if let Some(accessor) = &relationship_accessor {
+            debug_assert_relationship_field(Layout::new::<T>(), accessor);
+            assert_valid_fragmentation(
+                core::any::type_name::<T>(),
+                T::STORAGE_TYPE,
+                T::Mutability::MUTABLE,
+                accessor,
+            );
+        }
+
         Self {
             name: DebugName::type_name::<T>(),
             storage_type: T::STORAGE_TYPE,
@@ -284,10 +323,7 @@ impl ComponentDescriptor {
             mutable: T::Mutability::MUTABLE,
             summary_tick,
             clone_behavior: T::clone_behavior(),
-            relationship_accessor: T::relationship_accessor()
-                .map(|v| v.initializer)
-                .inspect(|v| debug_assert_relationship_field(Layout::new::<T>(), v))
-                .into(),
+            relationship_accessor: relationship_accessor.into(),
         }
     }
 
@@ -327,12 +363,14 @@ impl ComponentDescriptor {
             !summary_tick || matches!(storage_type, StorageType::Table),
             "Summary ticks are only supported for table components"
         );
+        let name: Cow<'static, str> = name.into();
         if let Some(accessor) = &relationship_accessor {
             debug_assert_relationship_field(layout, accessor);
+            assert_valid_fragmentation(&name, storage_type, mutable, accessor);
         }
 
         Self {
-            name: name.into().into(),
+            name: name.into(),
             storage_type,
             is_send_and_sync: true,
             type_id: None,
@@ -399,6 +437,26 @@ impl ComponentDescriptor {
     }
 }
 
+fn assert_valid_fragmentation(
+    name: &str,
+    storage_type: StorageType,
+    mutable: bool,
+    accessor: &RelationshipAccessorInitializer,
+) {
+    if let RelationshipAccessorInitializer::Relationship { fragmentation, .. } = accessor
+        && fragmentation.is_fragmenting()
+    {
+        assert!(
+            storage_type == StorageType::Table,
+            "Fragmenting relationship {name} must use table storage"
+        );
+        assert!(
+            !mutable,
+            "Fragmenting relationship {name} must be immutable"
+        );
+    }
+}
+
 fn debug_assert_relationship_field(layout: Layout, accessor: &RelationshipAccessorInitializer) {
     if let RelationshipAccessorInitializer::Relationship {
         entity_field_offset,
@@ -426,6 +484,26 @@ pub struct Components {
     pub(super) indices: TypeIdHashMap<ComponentId>,
     // This is kept internal and local to verify that no deadlocks can occur.
     pub(super) queued: bevy_platform::sync::RwLock<QueuedComponents>,
+    /// Registered pair ids, indexed by [`ComponentId::pair_slot`].
+    pairs: Vec<Option<PairInfo>>,
+    /// Slots in `pairs` that are free to reuse.
+    free_pair_slots: Vec<usize>,
+    /// The pair id of each registered (relationship, target) pair.
+    pair_ids: HashMap<(ComponentId, Entity), ComponentId>,
+    /// The pair ids of each target.
+    pairs_by_target: EntityHashMap<Vec<ComponentId>>,
+    /// Pairs that may need to be released: new pairs, whose target may not exist, and pairs whose
+    /// target was despawned. See [`World::flush`](crate::world::World::flush).
+    unchecked_pairs: Vec<ComponentId>,
+}
+
+/// A registered (relationship, target) pair.
+#[derive(Debug)]
+struct PairInfo {
+    /// A copy of the relationship's info, with the pair's id.
+    info: ComponentInfo,
+    relationship: ComponentId,
+    target: Entity,
 }
 
 impl Components {
@@ -512,7 +590,15 @@ impl Components {
     /// This will return an incorrect result if `id` did not come from the same world as `self`. It may return `None` or a garbage value.
     #[inline]
     pub fn get_info(&self, id: ComponentId) -> Option<&ComponentInfo> {
+        if id.is_pair() {
+            return self.get_pair_info(id).map(|pair| &pair.info);
+        }
         self.components.get(id.0).and_then(|info| info.as_ref())
+    }
+
+    #[inline]
+    fn get_pair_info(&self, id: ComponentId) -> Option<&PairInfo> {
+        self.pairs.get(id.pair_slot()).and_then(Option::as_ref)
     }
 
     /// Gets the [`ComponentDescriptor`] of the component with this [`ComponentId`] if it is present.
@@ -523,6 +609,11 @@ impl Components {
     /// This will return an incorrect result if `id` did not come from the same world as `self`. It may return `None` or a garbage value.
     #[inline]
     pub fn get_descriptor<'a>(&'a self, id: ComponentId) -> Option<Cow<'a, ComponentDescriptor>> {
+        if id.is_pair() {
+            return self
+                .get_pair_info(id)
+                .map(|pair| Cow::Borrowed(&pair.info.descriptor));
+        }
         self.components
             .get(id.0)
             .and_then(|info| info.as_ref().map(|info| Cow::Borrowed(&info.descriptor)))
@@ -544,6 +635,9 @@ impl Components {
     /// This will return an incorrect result if `id` did not come from the same world as `self`. It may return `None` or a garbage value.
     #[inline]
     pub fn get_name<'a>(&'a self, id: ComponentId) -> Option<DebugName> {
+        if id.is_pair() {
+            return self.get_pair_info(id).map(|pair| pair.info.name());
+        }
         self.components
             .get(id.0)
             .and_then(|info| info.as_ref().map(|info| info.descriptor.name()))
@@ -565,6 +659,18 @@ impl Components {
     /// `id` must be a valid and fully registered [`ComponentId`].
     #[inline]
     pub unsafe fn get_info_unchecked(&self, id: ComponentId) -> &ComponentInfo {
+        if id.is_pair() {
+            // SAFETY: The caller ensures `id` is valid.
+            return unsafe {
+                &self
+                    .pairs
+                    .get(id.pair_slot())
+                    .unwrap_unchecked()
+                    .as_ref()
+                    .unwrap_unchecked()
+                    .info
+            };
+        }
         // SAFETY: The caller ensures `id` is valid.
         unsafe {
             self.components
@@ -577,6 +683,11 @@ impl Components {
 
     #[inline]
     pub(crate) fn get_hooks_mut(&mut self, id: ComponentId) -> Option<&mut ComponentHooks> {
+        // Pairs copy their relationship's hooks when they are created, so the hooks of a
+        // relationship with pairs cannot change.
+        if id.is_pair() || self.pairs_of(id).next().is_some() {
+            return None;
+        }
         self.components
             .get_mut(id.0)
             .and_then(|info| info.as_mut().map(|info| &mut info.hooks))
@@ -624,6 +735,9 @@ impl Components {
     /// Those ids are still correct, but they are not usable in every context yet.
     #[inline]
     pub fn is_id_valid(&self, id: ComponentId) -> bool {
+        if id.is_pair() {
+            return self.get_pair_info(id).is_some();
+        }
         self.components.get(id.0).is_some_and(Option::is_some)
     }
 
@@ -736,11 +850,173 @@ impl Components {
         &mut self,
         component_id: ComponentId,
     ) -> Option<&mut MaybeRelationshipAccessor> {
+        if component_id.is_pair() {
+            return None;
+        }
         self.components
             .get_mut(component_id.index())
             .and_then(|info| {
                 info.as_mut()
                     .map(|info| &mut info.descriptor.relationship_accessor)
             })
+    }
+
+    /// Returns the [`Fragmentation`] of a component: whether it is a fragmenting
+    /// [`Relationship`](crate::relationship::Relationship). Returns
+    /// [`Fragmentation::NonFragmenting`] for components that are not relationships, for pair ids,
+    /// and for ids that are not registered.
+    #[inline]
+    pub fn fragmentation(&self, id: ComponentId) -> Fragmentation {
+        if id.is_pair() {
+            return Fragmentation::NonFragmenting;
+        }
+        self.components
+            .get(id.0)
+            .and_then(Option::as_ref)
+            .map_or(Fragmentation::NonFragmenting, |info| {
+                info.descriptor.relationship_accessor.fragmentation()
+            })
+    }
+
+    /// Returns the relationship and target of a pair id, or `None` if `id` is not a registered
+    /// pair id.
+    ///
+    /// See [`ComponentId::is_pair`].
+    #[inline]
+    pub fn get_pair(&self, id: ComponentId) -> Option<(ComponentId, Entity)> {
+        if !id.is_pair() {
+            return None;
+        }
+        self.get_pair_info(id)
+            .map(|pair| (pair.relationship, pair.target))
+    }
+
+    /// Returns the relationship of a pair id, or `id` itself if it is not a pair id.
+    #[inline]
+    pub fn relationship_of(&self, id: ComponentId) -> ComponentId {
+        self.get_pair(id)
+            .map_or(id, |(relationship, _)| relationship)
+    }
+
+    /// Returns the pair id of `relationship` and `target`, or `None` if no entity has related to
+    /// `target` through `relationship` since `target` was last cleaned up.
+    #[inline]
+    pub fn get_pair_id(&self, relationship: ComponentId, target: Entity) -> Option<ComponentId> {
+        self.pair_ids.get(&(relationship, target)).copied()
+    }
+
+    /// Returns the pair ids that have `target` as their target.
+    #[inline]
+    pub fn pairs_with_target(&self, target: Entity) -> &[ComponentId] {
+        self.pairs_by_target.get(&target).map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns the registered pair ids of `relationship`.
+    ///
+    /// This visits every registered pair.
+    pub fn pairs_of(&self, relationship: ComponentId) -> impl Iterator<Item = ComponentId> + '_ {
+        self.pairs
+            .iter()
+            .enumerate()
+            .filter_map(move |(slot, pair)| {
+                pair.as_ref()
+                    .filter(|pair| pair.relationship == relationship)
+                    .map(|_| ComponentId::from_pair_slot(slot))
+            })
+    }
+
+    /// Returns the number of registered pair ids.
+    #[inline]
+    pub fn pair_count(&self) -> usize {
+        self.pair_ids.len()
+    }
+
+    /// Returns the pair id of `relationship` and `target`, registering it if needed.
+    ///
+    /// # Panics
+    /// Panics if `relationship` is not a registered fragmenting relationship.
+    pub(crate) fn register_pair(
+        &mut self,
+        relationship: ComponentId,
+        target: Entity,
+    ) -> ComponentId {
+        if let Some(&id) = self.pair_ids.get(&(relationship, target)) {
+            return id;
+        }
+        let info = self
+            .get_info(relationship)
+            .expect("the relationship of a pair must be registered");
+        assert!(
+            self.fragmentation(relationship).is_fragmenting(),
+            "{} is not a fragmenting relationship",
+            info.name()
+        );
+        let info = ComponentInfo {
+            descriptor: info.descriptor.clone(),
+            hooks: info.hooks.clone(),
+            required_components: Default::default(),
+            required_by: Default::default(),
+        };
+        let slot = self.free_pair_slots.pop().unwrap_or(self.pairs.len());
+        let id = ComponentId::from_pair_slot(slot);
+        let pair = Some(PairInfo {
+            info,
+            relationship,
+            target,
+        });
+        if slot == self.pairs.len() {
+            self.pairs.push(pair);
+        } else {
+            self.pairs[slot] = pair;
+        }
+        self.pair_ids.insert((relationship, target), id);
+        self.pairs_by_target.entry(target).or_default().push(id);
+        self.unchecked_pairs.push(id);
+        id
+    }
+
+    /// Marks the pairs that have `target` as their target to be released once no entity has them.
+    #[inline]
+    pub(crate) fn target_despawned(&mut self, target: Entity) {
+        if let Some(pairs) = self.pairs_by_target.get(&target) {
+            self.unchecked_pairs.extend_from_slice(pairs);
+        }
+    }
+
+    /// Returns `true` if some pairs may need to be released.
+    #[inline]
+    pub(crate) fn has_unchecked_pairs(&self) -> bool {
+        !self.unchecked_pairs.is_empty()
+    }
+
+    /// Takes the pairs that may need to be released.
+    pub(crate) fn take_unchecked_pairs(&mut self) -> Vec<ComponentId> {
+        core::mem::take(&mut self.unchecked_pairs)
+    }
+
+    /// Returns pairs taken with [`Self::take_unchecked_pairs`] that still need to be checked.
+    pub(crate) fn return_unchecked_pairs(&mut self, pairs: Vec<ComponentId>) {
+        if self.unchecked_pairs.is_empty() {
+            self.unchecked_pairs = pairs;
+        } else {
+            self.unchecked_pairs.extend(pairs);
+        }
+    }
+
+    /// Releases a pair id so that its slot can be reused.
+    ///
+    /// The caller must ensure that no archetype contains the pair.
+    pub(crate) fn remove_pair(&mut self, id: ComponentId) {
+        let Some(pair) = self.pairs.get_mut(id.pair_slot()).and_then(Option::take) else {
+            return;
+        };
+        self.free_pair_slots.push(id.pair_slot());
+        self.pair_ids.remove(&(pair.relationship, pair.target));
+        if let Some(pairs) = self.pairs_by_target.get_mut(&pair.target) {
+            pairs.retain(|&pair_id| pair_id != id);
+            if pairs.is_empty() {
+                self.pairs_by_target.remove(&pair.target);
+            }
+        }
     }
 }

@@ -1,12 +1,12 @@
 use core::ops::Deref;
 
-use alloc::vec::Vec;
+use alloc::{borrow::Cow, vec::Vec};
 use bevy_utils::prelude::DebugName;
 
 use crate::{
     archetype::Archetype,
     change_detection::{MaybeLocation, MutUntyped, Tick},
-    component::{ComponentId, Mutable},
+    component::{ComponentId, Components, Mutable},
     entity::Entity,
     event::{EntityComponentsTrigger, Event, EventKey, EventTriggerState, Trigger},
     lifecycle::{
@@ -151,6 +151,16 @@ impl<'w> DeferredWorld<'w> {
         relationship_hook_mode: RelationshipHookMode,
         f: impl for<'a> FnOnce(MutUntyped<'a>) -> R,
     ) -> Result<Option<R>, EntityMutableFetchError> {
+        // The value of a fragmenting relationship decides the entity's archetype, so it can only
+        // change through removal and insertion.
+        assert!(
+            !component_id.is_pair()
+                && !self
+                    .components()
+                    .fragmentation(component_id)
+                    .is_fragmenting(),
+            "fragmenting relationships cannot be modified in place: insert a new value instead"
+        );
         let entity_cell = self.get_entity_mut(entity)?;
 
         if !entity_cell.contains_id(component_id) {
@@ -597,7 +607,7 @@ impl<'w> DeferredWorld<'w> {
                     ADD,
                     &mut AddEvent { entity },
                     &mut EntityComponentsTrigger {
-                        components: targets,
+                        components: &observed_components(self.components(), targets),
                         old_archetype,
                         new_archetype: Some(new_archetype),
                     },
@@ -645,7 +655,7 @@ impl<'w> DeferredWorld<'w> {
                     INSERT,
                     &mut InsertEvent { entity },
                     &mut EntityComponentsTrigger {
-                        components: targets,
+                        components: &observed_components(self.components(), targets),
                         old_archetype,
                         new_archetype: Some(new_archetype),
                     },
@@ -677,7 +687,7 @@ impl<'w> DeferredWorld<'w> {
                     DISCARD,
                     &mut DiscardEvent { entity },
                     &mut EntityComponentsTrigger {
-                        components: targets,
+                        components: &observed_components(self.components(), targets),
                         old_archetype: Some(old_archetype),
                         new_archetype,
                     },
@@ -725,7 +735,7 @@ impl<'w> DeferredWorld<'w> {
                     REMOVE,
                     &mut RemoveEvent { entity },
                     &mut EntityComponentsTrigger {
-                        components,
+                        components: &observed_components(self.components(), components),
                         old_archetype: Some(old_archetype),
                         new_archetype,
                     },
@@ -770,7 +780,7 @@ impl<'w> DeferredWorld<'w> {
                     DESPAWN,
                     &mut DespawnEvent { entity },
                     &mut EntityComponentsTrigger {
-                        components: archetype.components(),
+                        components: &observed_components(self.components(), archetype.components()),
                         old_archetype: Some(archetype),
                         new_archetype: None,
                     },
@@ -932,5 +942,21 @@ impl<I: Copy, F: FnMut() -> IT, IT: Iterator<Item = I>> AsSliceOrIterator<I>
             Self::Factory(func) => Iter::A((func)()),
             Self::Cached(cached) => Iter::B(cached.iter().copied()),
         }
+    }
+}
+
+/// Returns `ids` with pair ids replaced by their relationship, which is what observers watch.
+fn observed_components<'a>(
+    components: &Components,
+    ids: &'a [ComponentId],
+) -> Cow<'a, [ComponentId]> {
+    if ids.iter().any(|id| id.is_pair()) {
+        Cow::Owned(
+            ids.iter()
+                .map(|&id| components.relationship_of(id))
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(ids)
     }
 }

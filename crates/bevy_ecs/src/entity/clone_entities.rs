@@ -617,8 +617,10 @@ impl EntityCloner {
                 state.default_clone_fn = |_, ctx| ctx.move_component();
             }
 
-            filter.clone_components(source_archetype, target_archetype, |component| {
-                let handler = match state.clone_behavior_overrides.get(&component).or_else(|| {
+            let mut clone_component = |component: ComponentId| {
+                // Overrides of a fragmenting relationship apply to its pairs.
+                let overridden = world.components().relationship_of(component);
+                let handler = match state.clone_behavior_overrides.get(&overridden).or_else(|| {
                     world
                         .components()
                         .get_info(component)
@@ -678,6 +680,13 @@ impl EntityCloner {
                     else if !ctx.target_component_written() {
                         deferred_cloned_component_ids.push(component);
                     }
+                }
+            };
+            // Filters see fragmenting relationships, which are cloned as each of their pairs.
+            filter.clone_components(source_archetype, target_archetype, |component| {
+                match source_archetype.pairs_of(component) {
+                    [] => clone_component(component),
+                    pairs => pairs.iter().copied().for_each(&mut clone_component),
                 }
             });
         }
@@ -1132,14 +1141,14 @@ impl CloneByFilter for OptOut {
     ) {
         match self.insert_mode {
             InsertMode::Replace => {
-                for component in source_archetype.iter_components() {
+                for component in source_components(source_archetype) {
                     if !self.deny.contains(&component) {
                         clone_component(component);
                     }
                 }
             }
             InsertMode::Keep => {
-                for component in source_archetype.iter_components() {
+                for component in source_components(source_archetype) {
                     if !target_archetype.contains(component) && !self.deny.contains(&component) {
                         clone_component(component);
                     }
@@ -1147,6 +1156,15 @@ impl CloneByFilter for OptOut {
             }
         }
     }
+}
+
+/// Returns the components of `archetype`, with the fragmenting relationships of its pairs in place
+/// of the pairs.
+fn source_components(archetype: &Archetype) -> impl Iterator<Item = ComponentId> + '_ {
+    archetype
+        .iter_components()
+        .filter(|component| !component.is_pair())
+        .chain(archetype.relationships().iter().copied())
 }
 
 impl OptOut {

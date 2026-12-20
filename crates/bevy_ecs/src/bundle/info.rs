@@ -3,10 +3,11 @@ use bevy_platform::{
     collections::{HashMap, HashSet},
     hash::FixedHasher,
 };
-use bevy_ptr::{MovingPtr, OwningPtr};
+use bevy_ptr::{MovingPtr, OwningPtr, Ptr};
 use bevy_utils::TypeIdHashMap;
 use core::{any::TypeId, ptr::NonNull};
 use indexmap::{IndexMap, IndexSet};
+use smallvec::SmallVec;
 
 use crate::{
     archetype::{Archetype, BundleComponentStatus, ComponentStatus},
@@ -16,6 +17,7 @@ use crate::{
         ComponentId, Components, ComponentsRegistrator, RequiredComponentConstructor, StorageType,
     },
     entity::Entity,
+    relationship::Fragmentation,
     storage::{SparseSetIndex, SparseSets, Storages, Table, TableRow},
 };
 
@@ -74,6 +76,23 @@ pub struct BundleInfo {
 
     /// The list of constructors for all required components indirectly contributed by this bundle.
     pub(super) required_component_constructors: Box<[RequiredComponentConstructor]>,
+
+    /// The explicit components that are fragmenting relationships, in bundle order.
+    pub(super) fragmenting: Box<[FragmentingComponent]>,
+}
+
+/// An explicit component of a bundle that is a [fragmenting](crate::relationship::Fragmentation)
+/// relationship.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FragmentingComponent {
+    /// The index of the component among the bundle's explicit components.
+    pub index: usize,
+    /// The id of the relationship component.
+    pub id: ComponentId,
+    /// The offset of the relationship's target field in the component.
+    pub entity_field_offset: usize,
+    /// `true` for [`Fragmentation::Exclusive`](crate::relationship::Fragmentation::Exclusive).
+    pub exclusive: bool,
 }
 
 impl BundleInfo {
@@ -117,6 +136,24 @@ impl BundleInfo {
             panic!("Bundle {bundle_type_name} has duplicate components: {names:?}");
         }
 
+        let mut fragmenting = Vec::new();
+        for (index, &component_id) in component_ids.iter().enumerate() {
+            let fragmentation = components.fragmentation(component_id);
+            if fragmentation.is_fragmenting() {
+                // SAFETY: the caller ensures component_id is valid.
+                let info = unsafe { components.get_info_unchecked(component_id) };
+                fragmenting.push(FragmentingComponent {
+                    index,
+                    id: component_id,
+                    entity_field_offset: info
+                        .maybe_relationship_accessor()
+                        .entity_field_offset()
+                        .expect("fragmenting relationships have an entity field"),
+                    exclusive: fragmentation == Fragmentation::Exclusive,
+                });
+            }
+        }
+
         let mut depth_first_components = IndexMap::<_, _, FixedHasher>::default();
         for &component_id in &component_ids {
             // SAFETY: caller has verified that all ids are valid
@@ -135,6 +172,12 @@ impl BundleInfo {
             .into_iter()
             .filter(|&(required_id, _)| !explicit_component_ids.contains(&required_id))
             .inspect(|&(required_id, _)| {
+                assert!(
+                    !components.fragmentation(required_id).is_fragmenting(),
+                    "Bundle {bundle_type_name} requires the fragmenting relationship {}, but fragmenting relationships cannot be required components",
+                    // SAFETY: These ids came out of the passed `components`, so they must be valid.
+                    unsafe { components.get_info_unchecked(required_id).name() }
+                );
                 // SAFETY: These ids came out of the passed `components`, so they must be valid.
                 storages.prepare_component(required_id, unsafe {
                     components.get_info_unchecked(required_id)
@@ -152,7 +195,95 @@ impl BundleInfo {
             id,
             contributed_component_ids: component_ids.into(),
             required_component_constructors: required_components,
+            fragmenting: fragmenting.into(),
         }
+    }
+
+    /// Returns `true` if any explicit component of this bundle is a
+    /// [fragmenting](crate::relationship::Fragmentation) relationship.
+    ///
+    /// Inserting such a bundle requires the pair ids from [`BundleInfo::fragment_pairs`].
+    #[inline]
+    pub(crate) fn is_fragmenting(&self) -> bool {
+        !self.fragmenting.is_empty()
+    }
+
+    /// Reads the target of each fragmenting relationship in `bundle`, in bundle order.
+    ///
+    /// `bundle` must be of the type this [`BundleInfo`] was created for.
+    pub(crate) fn fragment_targets<T: DynamicBundle>(&self, bundle: &T) -> SmallVec<[Entity; 2]> {
+        let mut targets = SmallVec::new();
+        if self.fragmenting.is_empty() {
+            return targets;
+        }
+        let mut index = 0;
+        let mut fragmenting = self.fragmenting.iter().peekable();
+        bundle.component_ptrs(&mut |ptr| {
+            if let Some(component) = fragmenting.next_if(|component| component.index == index) {
+                // SAFETY: `ptr` points to the component at `index`, which is the relationship
+                // `component.id`, whose entity field lies at `entity_field_offset`.
+                targets.push(unsafe { read_target(ptr, component.entity_field_offset) });
+            }
+            index += 1;
+        });
+        assert_eq!(
+            targets.len(),
+            self.fragmenting.len(),
+            "`DynamicBundle::component_ptrs` must visit every component of the bundle"
+        );
+        targets
+    }
+
+    /// Reads the target of each fragmenting relationship among `components`, which must point to
+    /// the explicit components of this bundle, in order.
+    ///
+    /// # Safety
+    /// Each pointer must point to a valid value of the corresponding explicit component.
+    pub(crate) unsafe fn fragment_targets_from_ptrs(
+        &self,
+        components: &[OwningPtr<'_>],
+    ) -> SmallVec<[Entity; 2]> {
+        self.fragmenting
+            .iter()
+            .map(|component| {
+                // SAFETY: the caller ensures the pointer points to the relationship component.
+                unsafe {
+                    read_target(
+                        components[component.index].as_ref(),
+                        component.entity_field_offset,
+                    )
+                }
+            })
+            .collect()
+    }
+
+    /// Returns the pair id to insert for each fragmenting relationship of this bundle, given the
+    /// relationships' `targets` (in bundle order), registering pair ids as needed.
+    ///
+    /// With [`InsertMode::Keep`], an exclusive relationship the entity already has keeps its
+    /// current pair.
+    pub(crate) fn fragment_pairs(
+        &self,
+        components: &mut Components,
+        archetype: &Archetype,
+        insert_mode: InsertMode,
+        targets: &[Entity],
+    ) -> SmallVec<[ComponentId; 2]> {
+        debug_assert_eq!(targets.len(), self.fragmenting.len());
+        self.fragmenting
+            .iter()
+            .zip(targets)
+            .map(|(component, &target)| {
+                if insert_mode == InsertMode::Keep
+                    && component.exclusive
+                    && let Some(&existing) = archetype.pairs_of(component.id).first()
+                {
+                    existing
+                } else {
+                    components.register_pair(component.id, target)
+                }
+            })
+            .collect()
     }
 
     /// Returns a value identifying the associated [`Bundle`] type.
@@ -259,6 +390,9 @@ impl BundleInfo {
                 self.contributed_component_ids
                     .get_unchecked(bundle_component)
             };
+            // SAFETY: bundle_component is a valid index per unsafe bundle impl
+            let component_id =
+                unsafe { bundle_component_status.storage_id(bundle_component, component_id) };
             // SAFETY: bundle_component is a valid index per unsafe bundle impl
             let status = unsafe { bundle_component_status.get_status(bundle_component) };
             match storage_type {
@@ -373,6 +507,18 @@ impl BundleInfo {
             }
         }
     }
+}
+
+/// Reads the target [`Entity`] of a relationship component.
+///
+/// # Safety
+/// `ptr` must point to a valid relationship component whose entity field lies at
+/// `entity_field_offset`.
+#[inline]
+unsafe fn read_target(ptr: Ptr<'_>, entity_field_offset: usize) -> Entity {
+    // SAFETY: the caller ensures the field lies within the component, is aligned and holds a
+    // valid `Entity`.
+    unsafe { *ptr.byte_add(entity_field_offset).deref::<Entity>() }
 }
 
 /// The type of archetype move (or lack thereof) that will result from a bundle
@@ -547,6 +693,18 @@ impl Bundles {
         components: &Components,
         component_ids: &[ComponentId],
     ) -> BundleId {
+        // Bundles never contain pair ids, which are reused once released: a pair id stands for its
+        // relationship, whose pairs are found in the entity's archetype.
+        if component_ids.iter().any(|id| id.is_pair()) {
+            let mut normalized = Vec::with_capacity(component_ids.len());
+            for &id in component_ids {
+                let id = components.relationship_of(id);
+                if !normalized.contains(&id) {
+                    normalized.push(id);
+                }
+            }
+            return self.init_dynamic_info(storages, components, &normalized);
+        }
         let bundle_infos = &mut self.bundle_infos;
 
         // Use `raw_entry_mut` to avoid cloning `component_ids` to access `Entry`
@@ -582,6 +740,8 @@ impl Bundles {
         components: &Components,
         component_id: ComponentId,
     ) -> BundleId {
+        // Bundles never contain pair ids. See `init_dynamic_info`.
+        let component_id = components.relationship_of(component_id);
         let bundle_infos = &mut self.bundle_infos;
         let bundle_id = self
             .dynamic_component_bundle_ids

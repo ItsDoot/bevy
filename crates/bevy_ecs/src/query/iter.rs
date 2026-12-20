@@ -3497,6 +3497,50 @@ impl<T> Ord for NeutralOrd<T> {
     }
 }
 
+/// An iterator over the entities related to one target through a
+/// [fragmenting](crate::relationship::Fragmentation) relationship, in the archetypes a query
+/// matches.
+///
+/// Returned inside the iterators of [`Query::iter_related`](crate::system::Query::iter_related)
+/// and related methods.
+pub struct RelatedEntities<'w> {
+    archetypes: &'w Archetypes,
+    archetype_ids: alloc::vec::IntoIter<ArchetypeId>,
+    entities: core::slice::Iter<'w, ArchetypeEntity>,
+}
+
+impl<'w> RelatedEntities<'w> {
+    /// Iterates the entities of `archetype_ids`, which must be distinct archetypes of `archetypes`.
+    pub(crate) fn new(archetypes: &'w Archetypes, archetype_ids: Vec<ArchetypeId>) -> Self {
+        Self {
+            archetypes,
+            archetype_ids: archetype_ids.into_iter(),
+            entities: [].iter(),
+        }
+    }
+}
+
+impl Iterator for RelatedEntities<'_> {
+    type Item = Entity;
+
+    #[inline]
+    fn next(&mut self) -> Option<Entity> {
+        loop {
+            if let Some(entity) = self.entities.next() {
+                return Some(entity.id());
+            }
+            let archetype_id = self.archetype_ids.next()?;
+            self.entities = self.archetypes[archetype_id].entities().iter();
+        }
+    }
+}
+
+impl FusedIterator for RelatedEntities<'_> {}
+
+// SAFETY: The archetypes are distinct and each entity is in exactly one archetype, so no entity
+// is yielded twice.
+unsafe impl EntitySetIterator for RelatedEntities<'_> {}
+
 #[cfg(test)]
 #[expect(clippy::print_stdout, reason = "Allowed in tests.")]
 mod tests {

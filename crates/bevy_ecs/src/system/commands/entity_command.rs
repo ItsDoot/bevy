@@ -18,7 +18,7 @@ use crate::{
     error::EntityCommandOutput,
     name::Name,
     observer::IntoEntityObserver,
-    relationship::RelationshipHookMode,
+    relationship::{Relationship, RelationshipHookMode},
     system::Command,
     world::{error::EntityMutableFetchError, EntityWorldMut, FromWorld, World},
 };
@@ -244,6 +244,16 @@ pub fn remove_by_id(component_id: ComponentId) -> impl EntityCommand {
     let caller = MaybeLocation::caller();
     move |mut entity: EntityWorldMut| {
         entity.remove_by_id_with_caller(component_id, caller);
+    }
+}
+
+/// An [`EntityCommand`] that removes the pair of the fragmenting relationship `R` and `target`
+/// from an entity.
+#[track_caller]
+pub fn remove_pair<R: Relationship>(target: Entity) -> impl EntityCommand {
+    let caller = MaybeLocation::caller();
+    move |mut entity: EntityWorldMut| {
+        entity.remove_pair_with_caller::<R>(target, caller);
     }
 }
 

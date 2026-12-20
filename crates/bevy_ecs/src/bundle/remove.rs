@@ -1,6 +1,7 @@
 use alloc::vec::Vec;
 use bevy_ptr::ConstNonNull;
 use core::ptr::NonNull;
+use smallvec::SmallVec;
 
 use crate::{
     archetype::{Archetype, ArchetypeCreated, ArchetypeId, Archetypes, ARCHETYPE_CREATED},
@@ -20,7 +21,12 @@ use crate::{
 // (as we have exclusive world access, our pointers can't be invalidated externally).
 pub(crate) struct BundleRemover<'w> {
     world: UnsafeWorldCell<'w>,
-    bundle_info: ConstNonNull<BundleInfo>,
+    /// The removed bundle, or `None` when removing pairs with [`BundleRemover::new_for_pairs`].
+    bundle_info: Option<ConstNonNull<BundleInfo>>,
+    /// The ids removed from the entity, if they differ from the bundle's components that the
+    /// archetype contains: when removing pairs, or when the bundle has fragmenting relationships,
+    /// which are removed as all of their pairs.
+    removed: Option<SmallVec<[ComponentId; 4]>>,
     old_and_new_table: Option<(TableId, TableId)>,
     old_archetype: NonNull<Archetype>,
     new_archetype: NonNull<Archetype>,
@@ -97,8 +103,22 @@ impl<'w> BundleRemover<'w> {
         let tables = (old_archetype.table_id() != new_archetype.table_id())
             .then_some((old_archetype.table_id(), new_archetype.table_id()));
 
+        let removed = bundle_info.is_fragmenting().then(|| {
+            let mut removed = SmallVec::new();
+            for component_id in bundle_info.iter_explicit_components() {
+                let pairs = old_archetype.pairs_of(component_id);
+                if !pairs.is_empty() {
+                    removed.extend_from_slice(pairs);
+                } else if old_archetype.contains(component_id) {
+                    removed.push(component_id);
+                }
+            }
+            removed
+        });
+
         let remover = Self {
-            bundle_info: bundle_info.into(),
+            bundle_info: Some(bundle_info.into()),
+            removed,
             new_archetype: new_archetype.into(),
             old_archetype: old_archetype.into(),
             old_and_new_table: tables,
@@ -125,6 +145,98 @@ impl<'w> BundleRemover<'w> {
             }
         }
         Some(remover)
+    }
+
+    /// Creates a new [`BundleRemover`] that removes the given pair ids, which the archetype must
+    /// contain.
+    ///
+    /// # Safety
+    /// - `archetype_id` must correspond to a valid archetype in `world`.
+    /// - every id in `pairs` must be a pair id contained in that archetype.
+    pub(crate) unsafe fn new_for_pairs(
+        world: &'w mut World,
+        archetype_id: ArchetypeId,
+        pairs: &[ComponentId],
+        change_tick: Tick,
+    ) -> Self {
+        let (new_archetype_id, is_new_created) = if let [pair] = pairs
+            && let Some(cached) = world.archetypes[archetype_id]
+                .edges()
+                .get_archetype_after_pair_remove(*pair)
+        {
+            (cached, false)
+        } else {
+            let current_archetype = &world.archetypes[archetype_id];
+            let mut table_components: Vec<ComponentId> = current_archetype
+                .table_components()
+                .filter(|id| !pairs.contains(id))
+                .collect();
+            table_components.sort_unstable();
+            let sparse_set_components = current_archetype.sparse_set_components().collect();
+            // SAFETY: all components in `table_components` exist
+            let table_id = unsafe {
+                world.storages.tables.get_id_or_insert(
+                    &table_components,
+                    &world.components,
+                    change_tick,
+                )
+            };
+            // SAFETY: the table was created above and the components exist.
+            let (new_archetype_id, is_new_created) = unsafe {
+                world.archetypes.get_id_or_insert(
+                    &world.components,
+                    &world.observers,
+                    table_id,
+                    table_components,
+                    sparse_set_components,
+                )
+            };
+            if let [pair] = pairs {
+                world.archetypes.cache_archetype_after_pair_remove(
+                    archetype_id,
+                    *pair,
+                    new_archetype_id,
+                );
+            }
+            (new_archetype_id, is_new_created)
+        };
+
+        // SAFETY:
+        // - The caller ensures `archetype_id` is valid.
+        // - `new_archetype_id` was just created or fetched from the archetype graph.
+        let (old_archetype, new_archetype) = unsafe {
+            world
+                .archetypes
+                .get_maybe_disjoint_mut(archetype_id, new_archetype_id)
+        };
+        let new_archetype =
+            new_archetype.expect("removing a pair always changes the entity's archetype");
+        let remover = Self {
+            bundle_info: None,
+            removed: Some(pairs.iter().copied().collect()),
+            old_and_new_table: Some((old_archetype.table_id(), new_archetype.table_id())),
+            new_archetype: new_archetype.into(),
+            old_archetype: old_archetype.into(),
+            world: world.as_unsafe_world_cell(),
+            relationship_hook_mode: RelationshipHookMode::Run,
+            change_tick,
+        };
+        if is_new_created {
+            // SAFETY:
+            // - we have exclusive ownership of the world and hold no references to command queue or component data
+            // - as this goes through `DeferredWorld`, our pointers will not be invalidated
+            let mut world = unsafe { remover.world.into_deferred() };
+            // SAFETY: the ARCHETYPE_CREATED event_key corresponds to the ArchetypeCreated event's type
+            unsafe {
+                world.trigger_raw(
+                    ARCHETYPE_CREATED,
+                    &mut ArchetypeCreated(new_archetype_id),
+                    &mut GlobalTrigger,
+                    MaybeLocation::caller(),
+                );
+            }
+        }
+        remover
     }
 
     /// This can be passed to [`remove`](Self::remove) as the `pre_remove` function if you don't want to do anything before removing.
@@ -162,27 +274,49 @@ impl<'w> BundleRemover<'w> {
         unsafe {
             // SAFETY: We only keep access to archetype/bundle data.
             let mut deferred_world = self.world.into_deferred();
-            let mut cached_bundle_components_in_archetype = CachedIterator::from_factory(|| {
-                self.bundle_info
-                    .as_ref()
-                    .iter_explicit_components()
-                    .filter(|component_id| self.old_archetype.as_ref().contains(*component_id))
-            });
-            deferred_world.trigger_on_discard(
-                self.old_archetype.as_ref(),
-                Some(self.new_archetype.as_ref()),
-                entity,
-                &mut cached_bundle_components_in_archetype,
-                caller,
-                self.relationship_hook_mode,
-            );
-            deferred_world.trigger_on_remove(
-                self.old_archetype.as_ref(),
-                Some(self.new_archetype.as_ref()),
-                entity,
-                &mut cached_bundle_components_in_archetype,
-                caller,
-            );
+            if let Some(removed) = &self.removed {
+                deferred_world.trigger_on_discard(
+                    self.old_archetype.as_ref(),
+                    Some(self.new_archetype.as_ref()),
+                    entity,
+                    &mut &removed[..],
+                    caller,
+                    self.relationship_hook_mode,
+                );
+                deferred_world.trigger_on_remove(
+                    self.old_archetype.as_ref(),
+                    Some(self.new_archetype.as_ref()),
+                    entity,
+                    &mut &removed[..],
+                    caller,
+                );
+            } else {
+                let bundle_info = self.bundle_info.as_ref().unwrap_unchecked();
+                let mut cached_bundle_components_in_archetype =
+                    CachedIterator::from_factory(|| {
+                        bundle_info
+                            .as_ref()
+                            .iter_explicit_components()
+                            .filter(|component_id| {
+                                self.old_archetype.as_ref().contains(*component_id)
+                            })
+                    });
+                deferred_world.trigger_on_discard(
+                    self.old_archetype.as_ref(),
+                    Some(self.new_archetype.as_ref()),
+                    entity,
+                    &mut cached_bundle_components_in_archetype,
+                    caller,
+                    self.relationship_hook_mode,
+                );
+                deferred_world.trigger_on_remove(
+                    self.old_archetype.as_ref(),
+                    Some(self.new_archetype.as_ref()),
+                    entity,
+                    &mut cached_bundle_components_in_archetype,
+                    caller,
+                );
+            }
         }
 
         // SAFETY: We still have the cell, so this is unique, it doesn't conflict with other references, and we drop it shortly.
@@ -197,20 +331,35 @@ impl<'w> BundleRemover<'w> {
                 world.storages.tables.get_unchecked_mut(old_and_new_table.0)
             }),
             &world.components,
-            // SAFETY:
-            // bundle_info valid for 'w, returned reference is only live for the pre_remove call
-            unsafe { self.bundle_info.as_ref() }.explicit_components(),
+            // The ids actually removed, with fragmenting relationships as their pairs.
+            match &self.removed {
+                Some(removed) => removed,
+                // SAFETY: `bundle_info` is `Some` whenever `removed` is `None`. It is valid for
+                // 'w, and the returned reference is only live for the pre_remove call.
+                None => unsafe { self.bundle_info.as_ref().unwrap_unchecked().as_ref() }
+                    .explicit_components(),
+            },
         );
 
         // Handle sparse set removes
-        // SAFETY:
-        // bundle_info valid for 'w, returned reference is only live for the loop
-        for component_id in unsafe { self.bundle_info.as_ref() }.iter_explicit_components() {
+        let removed: &[ComponentId] = match &self.removed {
+            Some(removed) => removed,
+            // SAFETY: `bundle_info` is `Some` whenever `removed` is `None`. It is valid for 'w,
+            // and the returned reference is only live for the loop.
+            None => unsafe { self.bundle_info.as_ref().unwrap_unchecked().as_ref() }
+                .explicit_components(),
+        };
+        for &component_id in removed {
             // SAFETY:
             // old_archetype valid for 'w, returned reference is only live for the loop
             let old_archetype = unsafe { self.old_archetype.as_ref() };
             if old_archetype.contains(component_id) {
-                world.removed_components.write(component_id, entity);
+                // Removed pairs are reported as removals of their relationship.
+                let reported_id = world
+                    .components
+                    .get_pair(component_id)
+                    .map_or(component_id, |(relationship, _)| relationship);
+                world.removed_components.write(reported_id, entity);
 
                 // Make sure to drop components stored in sparse sets.
                 // Dense components are dropped later in `move_to_and_drop_missing_unchecked`.
@@ -382,11 +531,16 @@ impl BundleInfo {
             let mut next_sparse_set_components;
             let next_table_id;
             {
-                let current_archetype = &mut archetypes[archetype_id];
+                let current_archetype = &archetypes[archetype_id];
                 let mut removed_table_components = Vec::new();
                 let mut removed_sparse_set_components = Vec::new();
                 for component_id in self.iter_explicit_components() {
-                    if current_archetype.contains(component_id) {
+                    let pairs = current_archetype.pairs_of(component_id);
+                    if !pairs.is_empty() {
+                        // Fragmenting relationships are removed as all of their pairs, which
+                        // are always table components.
+                        removed_table_components.extend_from_slice(pairs);
+                    } else if current_archetype.contains(component_id) {
                         // SAFETY: bundle components were already initialized by bundles.get_info
                         let component_info = unsafe { components.get_info_unchecked(component_id) };
                         match component_info.storage_type() {
@@ -398,9 +552,7 @@ impl BundleInfo {
                     } else if !intersection {
                         // A component in the bundle was not present in the entity's archetype, so this
                         // removal is invalid. Cache the result in the archetype graph.
-                        current_archetype
-                            .edges_mut()
-                            .cache_archetype_after_bundle_take(self.id(), None);
+                        archetypes.cache_archetype_after_bundle_take(archetype_id, self.id(), None);
                         return (None, false);
                     }
                 }
@@ -445,16 +597,11 @@ impl BundleInfo {
             };
             (Some(new_archetype_id), is_new_created)
         };
-        let current_archetype = &mut archetypes[archetype_id];
         // Cache the result in an edge.
         if intersection {
-            current_archetype
-                .edges_mut()
-                .cache_archetype_after_bundle_remove(self.id(), result);
+            archetypes.cache_archetype_after_bundle_remove(archetype_id, self.id(), result);
         } else {
-            current_archetype
-                .edges_mut()
-                .cache_archetype_after_bundle_take(self.id(), result);
+            archetypes.cache_archetype_after_bundle_take(archetype_id, self.id(), result);
         }
         (result, is_new_created)
     }

@@ -424,6 +424,11 @@ impl DeriveComponent {
 
         let relationship_target = &relationship.relationship_target;
         let allow_self_referential = relationship.allow_self_referential;
+        let fragmentation = match (relationship.fragmenting, relationship.non_exclusive) {
+            (false, _) => quote!(NonFragmenting),
+            (true, false) => quote!(Exclusive),
+            (true, true) => quote!(NonExclusive),
+        };
 
         let fqdefault = FQDefault.into_token_stream();
 
@@ -431,6 +436,7 @@ impl DeriveComponent {
             impl #impl_generics #bevy_ecs::relationship::Relationship for #struct_name #type_generics #where_clause {
                 type RelationshipTarget = #relationship_target;
                 const ALLOW_SELF_REFERENTIAL: bool = #allow_self_referential;
+                const FRAGMENTATION: #bevy_ecs::relationship::Fragmentation = #bevy_ecs::relationship::Fragmentation::#fragmentation;
 
                 #[inline(always)]
                 fn get(&self) -> #bevy_ecs::entity::Entity {
@@ -615,6 +621,8 @@ pub struct Require {
 pub struct Relationship {
     relationship_target: Type,
     allow_self_referential: bool,
+    fragmenting: bool,
+    non_exclusive: bool,
 }
 
 /// Derived `#[relationship_target]` attribute information.
@@ -728,18 +736,29 @@ mod kw {
     syn::custom_keyword!(relationship);
     syn::custom_keyword!(linked_spawn);
     syn::custom_keyword!(allow_self_referential);
+    syn::custom_keyword!(fragmenting);
+    syn::custom_keyword!(non_exclusive);
 }
 
 impl Parse for Relationship {
     fn parse(input: syn::parse::ParseStream) -> Result<Self> {
         let mut relationship_target: Option<Type> = None;
         let mut allow_self_referential: bool = false;
+        let mut fragmenting: bool = false;
+        let mut non_exclusive: bool = false;
+        let mut non_exclusive_span = None;
 
         while !input.is_empty() {
             let lookahead = input.lookahead1();
             if lookahead.peek(kw::allow_self_referential) {
                 input.parse::<kw::allow_self_referential>()?;
                 allow_self_referential = true;
+            } else if lookahead.peek(kw::fragmenting) {
+                input.parse::<kw::fragmenting>()?;
+                fragmenting = true;
+            } else if lookahead.peek(kw::non_exclusive) {
+                non_exclusive_span = Some(input.parse::<kw::non_exclusive>()?.span);
+                non_exclusive = true;
             } else if lookahead.peek(kw::relationship_target) {
                 input.parse::<kw::relationship_target>()?;
                 input.parse::<Token![=]>()?;
@@ -751,11 +770,21 @@ impl Parse for Relationship {
                 input.parse::<Token![,]>()?;
             }
         }
+        if let Some(span) = non_exclusive_span
+            && !fragmenting
+        {
+            return Err(syn::Error::new(
+                span,
+                "`non_exclusive` requires `fragmenting`: only fragmenting relationships can have more than one target per entity",
+            ));
+        }
         Ok(Relationship {
             relationship_target: relationship_target.ok_or_else(|| {
                 syn::Error::new(input.span(), "Missing `relationship_target = X` attribute")
             })?,
             allow_self_referential,
+            fragmenting,
+            non_exclusive,
         })
     }
 }

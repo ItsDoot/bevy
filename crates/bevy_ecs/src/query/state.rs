@@ -1,5 +1,5 @@
 use crate::{
-    archetype::{Archetype, ArchetypeGeneration, ArchetypeId},
+    archetype::{Archetype, ArchetypeChange, ArchetypeGeneration, ArchetypeId},
     change_detection::Tick,
     component::ComponentId,
     entity::{Entity, EntityEquivalent, EntitySet, UniqueEntityArray},
@@ -10,6 +10,7 @@ use crate::{
         QueryCombinationIter, QueryContiguousIter, QueryContiguousParIter, QueryIter,
         QueryNotDenseError, QueryParIter, SingleEntityQueryData, WorldQuery,
     },
+    relationship::Relationship,
     storage::TableId,
     system::Query,
     world::{unsafe_world_cell::UnsafeWorldCell, DeferredWorld, World, WorldId},
@@ -26,7 +27,7 @@ use bevy_utils::prelude::DebugName;
 use bevy_utils::prelude::ShortName;
 #[cfg(debug_assertions)]
 use core::any::TypeId;
-use core::{fmt, ptr};
+use core::{fmt, iter::FusedIterator, ptr};
 use fixedbitset::FixedBitSet;
 use log::warn;
 #[cfg(feature = "trace")]
@@ -517,12 +518,17 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// have unique access to the components they query.
     /// This does not validate that `world.id()` matches `self.world_id`. Calling this on a `world`
     /// with a mismatched [`WorldId`] is unsound.
+    ///
+    /// # Panics
+    ///
+    /// If an archetype or table was removed from `world` since this state was last updated.
     pub unsafe fn query_unchecked_manual_with_ticks<'w, 's>(
         &'s self,
         world: UnsafeWorldCell<'w>,
         last_run: Tick,
         this_run: Tick,
     ) -> Query<'w, 's, D, F> {
+        self.assert_not_stale(world);
         // SAFETY:
         // - The caller ensured we have the correct access to the world.
         // - The caller ensured that the world matches.
@@ -614,53 +620,119 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         D::update_archetypes(&mut self.fetch_state, world);
         F::update_archetypes(&mut self.filter_state, world);
         // skip if we are already up to date
-        if self.archetype_generation == world.archetypes().generation() {
+        let archetypes = world.archetypes();
+        let generation = archetypes.generation();
+        if self.archetype_generation == generation {
             return;
         }
-        if self.component_access.required.is_clear() {
-            let archetypes = world.archetypes();
-            let old_generation =
-                core::mem::replace(&mut self.archetype_generation, archetypes.generation());
-
-            for archetype in &archetypes[old_generation..] {
-                // SAFETY: The validate_world call ensures that the world is the same the QueryState
-                // was initialized from.
-                unsafe {
-                    self.new_archetype(archetype);
+        if let Some(changes) = archetypes.changes_since(self.archetype_generation) {
+            for change in changes {
+                match *change {
+                    ArchetypeChange::Created(archetype_id) => {
+                        let archetype = &archetypes[archetype_id];
+                        // A later change in `changes` removes this archetype if it is dead.
+                        if archetype.is_alive() {
+                            // SAFETY: The validate_world call ensures that the world is the same the QueryState
+                            // was initialized from.
+                            unsafe {
+                                self.new_archetype(archetype);
+                            }
+                        }
+                    }
+                    ArchetypeChange::Removed(archetype_id) => {
+                        self.remove_archetype(archetype_id);
+                    }
+                    ArchetypeChange::TableRemoved(table_id) => {
+                        self.remove_table(table_id);
+                    }
                 }
             }
         } else {
-            // if there are required components, we can optimize by only iterating through archetypes
-            // that contain at least one of the required components
-            let potential_archetypes = self
-                .component_access
-                .required
-                .iter()
-                .filter_map(|component_id| {
-                    world
-                        .archetypes()
-                        .component_index()
-                        .get(&component_id)
-                        .map(|index| index.keys())
-                })
-                // select the component with the fewest archetypes
-                .min_by_key(ExactSizeIterator::len);
-            if let Some(archetypes) = potential_archetypes {
-                for archetype_id in archetypes {
-                    // exclude archetypes that have already been processed
-                    if archetype_id < &self.archetype_generation.0 {
-                        continue;
-                    }
-                    // SAFETY: get_potential_archetypes only returns archetype ids that are valid for the world
-                    let archetype = &world.archetypes()[*archetype_id];
+            // The changes since our last update are no longer recorded, so start over.
+            self.matched_tables.clear();
+            self.matched_archetypes.clear();
+            self.matched_storage_ids.clear();
+            if self.component_access.required.is_clear() {
+                for archetype in archetypes.iter() {
                     // SAFETY: The validate_world call ensures that the world is the same the QueryState
                     // was initialized from.
                     unsafe {
                         self.new_archetype(archetype);
                     }
                 }
+            } else {
+                // if there are required components, we can optimize by only iterating through archetypes
+                // that contain at least one of the required components
+                let potential_archetypes = self
+                    .component_access
+                    .required
+                    .iter()
+                    .map(|component_id| {
+                        archetypes
+                            .component_index()
+                            .get(&component_id)
+                            .map(|index| index.keys())
+                    })
+                    // select the component with the fewest archetypes
+                    .min_by_key(|archetypes| archetypes.as_ref().map_or(0, ExactSizeIterator::len));
+                // A required component that is in no archetype means nothing matches.
+                if let Some(Some(potential_archetypes)) = potential_archetypes {
+                    for archetype_id in potential_archetypes {
+                        // SAFETY: The component index only contains ids of live archetypes,
+                        // and the validate_world call ensures that the world is the same the
+                        // QueryState was initialized from.
+                        unsafe {
+                            self.new_archetype(&archetypes[*archetype_id]);
+                        }
+                    }
+                }
             }
-            self.archetype_generation = world.archetypes().generation();
+        }
+        self.archetype_generation = generation;
+    }
+
+    /// Forgets a removed archetype.
+    fn remove_archetype(&mut self, archetype_id: ArchetypeId) {
+        let archetype_index = archetype_id.index();
+        if self.matched_archetypes.contains(archetype_index) {
+            self.matched_archetypes.set(archetype_index, false);
+            if !self.is_dense {
+                // SAFETY: `matched_storage_ids` stores `ArchetypeId`s when the query is not dense.
+                self.matched_storage_ids
+                    .retain(|id| unsafe { id.archetype_id } != archetype_id);
+            }
+        }
+    }
+
+    /// Forgets a removed table.
+    fn remove_table(&mut self, table_id: TableId) {
+        let table_index = table_id.as_usize();
+        if self.matched_tables.contains(table_index) {
+            self.matched_tables.set(table_index, false);
+            if self.is_dense {
+                // SAFETY: `matched_storage_ids` stores `TableId`s when the query is dense.
+                self.matched_storage_ids
+                    .retain(|id| unsafe { id.table_id } != table_id);
+            }
+        }
+    }
+
+    /// Panics if an archetype or table was removed since this state was last updated.
+    ///
+    /// The ids of removed archetypes and tables are reused, so a state that has not seen a
+    /// removal may consider a reused id matched and access data that does not exist.
+    #[inline]
+    #[track_caller]
+    pub(crate) fn assert_not_stale(&self, world: UnsafeWorldCell) {
+        #[inline(never)]
+        #[track_caller]
+        #[cold]
+        fn panic_stale() -> ! {
+            panic!("This QueryState was not updated after an archetype was removed. Call `QueryState::update_archetypes` before using it with this World.");
+        }
+
+        if self.archetype_generation < world.archetypes().last_removal_generation() {
+            panic_stale();
         }
     }
 
@@ -949,7 +1021,9 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         // SAFETY: `D: SingleEntityQueryData`, so we do not need to call `init_access`
         QueryState {
             world_id: self.world_id,
-            archetype_generation: self.archetype_generation,
+            // If either state missed an archetype removal, the joined state must be treated as
+            // stale too, since its matched ids may refer to reused slots.
+            archetype_generation: self.archetype_generation.min(other.archetype_generation),
             matched_storage_ids,
             is_dense,
             fetch_state: new_fetch_state,
@@ -1400,6 +1474,35 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         entities: EntityList,
     ) -> QueryManyUniqueIter<'w, 's, D::ReadOnly, F, EntityList::IntoIter> {
         self.query_manual(world).iter_many_unique_inner(entities)
+    }
+
+    /// Returns an iterator over the query items of the entities related to `target` through
+    /// the [fragmenting](crate::relationship::Fragmentation) relationship `R`.
+    ///
+    /// See [`Query::iter_related`](crate::system::Query::iter_related).
+    #[inline]
+    pub fn iter_related<'w, 's, R: Relationship>(
+        &'s mut self,
+        world: &'w World,
+        target: Entity,
+    ) -> impl FusedIterator<Item = ROQueryItem<'w, 's, D>> {
+        self.query(world).iter_related_inner::<R>(target)
+    }
+
+    /// Returns an iterator over the query items of the entities related to `target` through
+    /// the [fragmenting](crate::relationship::Fragmentation) relationship `R`.
+    ///
+    /// See [`Query::iter_related`](crate::system::Query::iter_related).
+    #[inline]
+    pub fn iter_related_mut<'w, 's, R: Relationship>(
+        &'s mut self,
+        world: &'w mut World,
+        target: Entity,
+    ) -> impl FusedIterator<Item = D::Item<'w, 's>>
+    where
+        D: IterQueryData,
+    {
+        self.query_mut(world).iter_related_inner::<R>(target)
     }
 
     /// Returns an iterator over the unique query items generated from an [`EntitySet`].

@@ -28,7 +28,7 @@ pub use identifier::WorldId;
 pub use spawn_batch::*;
 
 use crate::{
-    archetype::{ArchetypeCreated, ArchetypeId, Archetypes, ARCHETYPE_CREATED},
+    archetype::{Archetype, ArchetypeCreated, ArchetypeId, Archetypes, ARCHETYPE_CREATED},
     bundle::{
         Bundle, BundleId, BundleInfo, BundleInserter, BundleSpawner, Bundles, DynamicBundle,
         InsertMode, NoBundleEffect,
@@ -73,6 +73,7 @@ use bevy_ptr::{move_as_ptr, MovingPtr, OwningPtr, Ptr};
 use bevy_utils::prelude::DebugName;
 use core::{any::TypeId, fmt, mem::DropGuard};
 use log::warn;
+use smallvec::SmallVec;
 use unsafe_world_cell::{UnsafeEntityCell, UnsafeWorldCell};
 
 /// Stores and exposes operations on [entities](Entity), [components](Component), resources,
@@ -253,6 +254,42 @@ impl World {
     #[inline]
     pub fn archetypes(&self) -> &Archetypes {
         &self.archetypes
+    }
+
+    /// Removes every archetype that contains no entities, except the empty archetype, along with
+    /// any table no remaining archetype uses.
+    ///
+    /// Archetypes and tables are otherwise kept until the world is dropped. Removing unused ones
+    /// frees their memory and makes queries skip them, at the cost of recreating them if entities
+    /// with those components are spawned again.
+    ///
+    /// Removed archetype and table ids are reused. Any [`QueryState`] used with this world after
+    /// this call must be updated with [`QueryState::update_archetypes`] first; methods that update
+    /// it automatically do so.
+    ///
+    /// Returns the number of archetypes removed.
+    pub fn remove_empty_archetypes(&mut self) -> usize {
+        let empty: Vec<ArchetypeId> = self
+            .archetypes
+            .iter()
+            .filter(|archetype| archetype.is_empty() && archetype.id() != ArchetypeId::EMPTY)
+            .map(Archetype::id)
+            .collect();
+        for &archetype_id in &empty {
+            self.remove_archetype(archetype_id);
+        }
+        empty.len()
+    }
+
+    /// Removes an empty archetype, and its table if no other archetype uses it.
+    ///
+    /// # Panics
+    /// Panics if the archetype is the empty archetype, was already removed, or contains entities.
+    pub(crate) fn remove_archetype(&mut self, archetype_id: ArchetypeId) {
+        if let Some(table_id) = self.archetypes.remove(archetype_id) {
+            self.storages.tables.remove(table_id);
+            self.archetypes.table_removed(table_id);
+        }
     }
 
     /// Retrieves this world's [`Components`] collection.
@@ -2633,6 +2670,7 @@ impl World {
         struct InserterArchetypeCache<'w> {
             inserter: BundleInserter<'w>,
             archetype_id: ArchetypeId,
+            pairs: SmallVec<[ComponentId; 2]>,
         }
 
         let change_tick = self.change_tick();
@@ -2646,6 +2684,12 @@ impl World {
                     panic!("error[B0003]: Could not insert a bundle (of type `{}`) for entity {first_entity} because: {err}. See: https://bevyengine.org/learn/errors/b0003", core::any::type_name::<B>());
                 }
                 Ok(first_location) => {
+                    let pairs = self.bundle_fragment_pairs(
+                        bundle_id,
+                        first_location.archetype_id,
+                        &first_bundle,
+                        insert_mode,
+                    );
                     let mut cache = InserterArchetypeCache {
                         // SAFETY: we initialized this bundle_id in `register_info`
                         inserter: unsafe {
@@ -2654,9 +2698,11 @@ impl World {
                                 first_location.archetype_id,
                                 bundle_id,
                                 change_tick,
+                                &pairs,
                             )
                         },
                         archetype_id: first_location.archetype_id,
+                        pairs,
                     };
                     move_as_ptr!(first_bundle);
                     // SAFETY: `entity` is valid, `location` matches entity, bundle matches inserter, B::Effect: NoBundleEffect
@@ -2674,7 +2720,18 @@ impl World {
                     for (entity, bundle) in batch_iter {
                         match cache.inserter.entities().get_spawned(entity) {
                             Ok(location) => {
-                                if location.archetype_id != cache.archetype_id {
+                                let pairs = if cache.pairs.is_empty() {
+                                    SmallVec::new()
+                                } else {
+                                    cache.inserter.fragment_pairs(
+                                        location.archetype_id,
+                                        &bundle,
+                                        insert_mode,
+                                    )
+                                };
+                                if location.archetype_id != cache.archetype_id
+                                    || pairs != cache.pairs
+                                {
                                     cache = InserterArchetypeCache {
                                         // SAFETY: we initialized this bundle_id in `register_info`
                                         inserter: unsafe {
@@ -2683,9 +2740,11 @@ impl World {
                                                 location.archetype_id,
                                                 bundle_id,
                                                 change_tick,
+                                                &pairs,
                                             )
                                         },
                                         archetype_id: location.archetype_id,
+                                        pairs,
                                     }
                                 }
                                 move_as_ptr!(bundle);
@@ -2783,6 +2842,7 @@ impl World {
         struct InserterArchetypeCache<'w> {
             inserter: BundleInserter<'w>,
             archetype_id: ArchetypeId,
+            pairs: SmallVec<[ComponentId; 2]>,
         }
 
         let change_tick = self.change_tick();
@@ -2797,6 +2857,12 @@ impl World {
         let cache = loop {
             if let Some((first_entity, first_bundle)) = batch_iter.next() {
                 if let Ok(first_location) = self.entities().get_spawned(first_entity) {
+                    let pairs = self.bundle_fragment_pairs(
+                        bundle_id,
+                        first_location.archetype_id,
+                        &first_bundle,
+                        insert_mode,
+                    );
                     let mut cache = InserterArchetypeCache {
                         // SAFETY: we initialized this bundle_id in `register_bundle_info`
                         inserter: unsafe {
@@ -2805,9 +2871,11 @@ impl World {
                                 first_location.archetype_id,
                                 bundle_id,
                                 change_tick,
+                                &pairs,
                             )
                         },
                         archetype_id: first_location.archetype_id,
+                        pairs,
                     };
 
                     move_as_ptr!(first_bundle);
@@ -2837,7 +2905,14 @@ impl World {
         if let Some(mut cache) = cache {
             for (entity, bundle) in batch_iter {
                 if let Ok(location) = cache.inserter.entities().get_spawned(entity) {
-                    if location.archetype_id != cache.archetype_id {
+                    let pairs = if cache.pairs.is_empty() {
+                        SmallVec::new()
+                    } else {
+                        cache
+                            .inserter
+                            .fragment_pairs(location.archetype_id, &bundle, insert_mode)
+                    };
+                    if location.archetype_id != cache.archetype_id || pairs != cache.pairs {
                         cache = InserterArchetypeCache {
                             // SAFETY: we initialized this bundle_id in `register_info`
                             inserter: unsafe {
@@ -2846,9 +2921,11 @@ impl World {
                                     location.archetype_id,
                                     bundle_id,
                                     change_tick,
+                                    &pairs,
                                 )
                             },
                             archetype_id: location.archetype_id,
+                            pairs,
                         }
                     }
 
@@ -3013,8 +3090,15 @@ impl World {
                     let tick = world.change_tick();
                     // SAFETY:
                     // - `location.archetype_id` is part of a valid `EntityLocation`.
-                    let mut bundle_inserter =
-                        unsafe { BundleInserter::new::<R>(world, location.archetype_id, tick) };
+                    let mut bundle_inserter = unsafe {
+                        BundleInserter::new::<R>(
+                            world,
+                            location.archetype_id,
+                            tick,
+                            &value,
+                            InsertMode::Replace,
+                        )
+                    };
                     // SAFETY:
                     // - `location` matches current entity and thus must currently exist in the source
                     //   archetype for this inserter and its location within the archetype.
@@ -3244,6 +3328,53 @@ impl World {
     pub fn flush(&mut self) {
         self.flush_components();
         self.flush_commands();
+        if self.components.has_unchecked_pairs()
+            && self.command_queue_start == 0
+            && self.command_queue_is_empty()
+        {
+            self.release_unused_pairs();
+        }
+    }
+
+    /// Releases the pairs of fragmenting relationships whose target does not exist and that no
+    /// entity has, removing the archetypes that contain them.
+    ///
+    /// A pair whose target does not exist but that entities still have is checked again on a
+    /// later flush.
+    fn release_unused_pairs(&mut self) {
+        let mut pairs = self.components.take_unchecked_pairs();
+        pairs.sort_unstable();
+        pairs.dedup();
+        pairs.retain(|&pair| {
+            let Some((_, target)) = self.components.get_pair(pair) else {
+                // Already released.
+                return false;
+            };
+            if self.entities.contains_spawned(target) {
+                // Checked again when the target is despawned.
+                return false;
+            }
+            let archetypes: Vec<ArchetypeId> = self
+                .archetypes
+                .component_index()
+                .get(&pair)
+                .map(|archetypes| archetypes.keys().copied().collect())
+                .unwrap_or_default();
+            if archetypes
+                .iter()
+                .any(|&archetype_id| !self.archetypes[archetype_id].is_empty())
+            {
+                return true;
+            }
+            for archetype_id in archetypes {
+                self.remove_archetype(archetype_id);
+            }
+            self.components.remove_pair(pair);
+            false
+        });
+        if !pairs.is_empty() {
+            self.components.return_unchecked_pairs(pairs);
+        }
     }
 
     /// Increments the world's current change tick and returns the old value.
@@ -3515,6 +3646,63 @@ impl World {
 
         // SAFETY: We just initialized the bundle so its id should definitely be valid.
         unsafe { self.bundles.get(id).unwrap_unchecked() }
+    }
+
+    /// Returns the pair id to insert for each fragmenting relationship in `bundle`, registering
+    /// pair ids as needed. Returns an empty list if the bundle has no fragmenting relationships.
+    ///
+    /// `archetype_id` must be the archetype of the entity the bundle is inserted into.
+    pub(crate) fn bundle_fragment_pairs<T: DynamicBundle>(
+        &mut self,
+        bundle_id: BundleId,
+        archetype_id: ArchetypeId,
+        bundle: &T,
+        insert_mode: InsertMode,
+    ) -> SmallVec<[ComponentId; 2]> {
+        let bundle_info = self
+            .bundles
+            .get(bundle_id)
+            .expect("the bundle must be registered");
+        if !bundle_info.is_fragmenting() {
+            return SmallVec::new();
+        }
+        let targets = bundle_info.fragment_targets(bundle);
+        bundle_info.fragment_pairs(
+            &mut self.components,
+            &self.archetypes[archetype_id],
+            insert_mode,
+            &targets,
+        )
+    }
+
+    /// Like [`World::bundle_fragment_pairs`], for a bundle given as pointers to its explicit
+    /// components.
+    ///
+    /// # Safety
+    /// Each pointer must point to a valid value of the corresponding explicit component of the
+    /// bundle.
+    pub(crate) unsafe fn bundle_fragment_pairs_from_ptrs(
+        &mut self,
+        bundle_id: BundleId,
+        archetype_id: ArchetypeId,
+        components: &[OwningPtr<'_>],
+        insert_mode: InsertMode,
+    ) -> SmallVec<[ComponentId; 2]> {
+        let bundle_info = self
+            .bundles
+            .get(bundle_id)
+            .expect("the bundle must be registered");
+        if !bundle_info.is_fragmenting() {
+            return SmallVec::new();
+        }
+        // SAFETY: ensured by the caller
+        let targets = unsafe { bundle_info.fragment_targets_from_ptrs(components) };
+        bundle_info.fragment_pairs(
+            &mut self.components,
+            &self.archetypes[archetype_id],
+            insert_mode,
+            &targets,
+        )
     }
 
     pub(crate) fn register_bundle_info<B: Bundle>(&mut self) -> BundleId {

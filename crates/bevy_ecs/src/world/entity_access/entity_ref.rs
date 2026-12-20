@@ -6,6 +6,7 @@ use crate::{
     query::{
         Access, QueryAccessError, ReadOnlyQueryData, ReleaseStateQueryData, SingleEntityQueryData,
     },
+    relationship::Relationship,
     world::{
         error::EntityComponentError, unsafe_world_cell::UnsafeEntityCell, DynamicComponentFetch,
         FilteredEntityRef, Ref, WorldId,
@@ -128,6 +129,64 @@ impl<'w> EntityRef<'w> {
     pub fn get<T: Component>(&self) -> Option<&'w T> {
         // SAFETY: We have read-only access to all components of this entity.
         unsafe { self.cell.get::<T>() }
+    }
+
+    /// Gets the relationship `R` of the current entity to `target`.
+    /// Returns `None` if the entity is not related to `target` through `R`.
+    ///
+    /// For a [non-exclusive](crate::relationship::Fragmentation::NonExclusive) relationship this
+    /// reads the pair of `R` and `target`, where [`EntityRef::get`] returns any one of the pairs.
+    #[inline]
+    pub fn get_related<R: Relationship>(&self, target: Entity) -> Option<&'w R> {
+        if !R::FRAGMENTATION.is_fragmenting() {
+            return self
+                .get::<R>()
+                .filter(|relationship| relationship.get() == target);
+        }
+        let components = self.cell.world().components();
+        let relationship = components.get_id(TypeId::of::<R>())?;
+        let pair = components.get_pair_id(relationship, target)?;
+        // SAFETY:
+        // - We have read-only access to all components of this entity.
+        // - The pairs of `R` store values of `R`.
+        unsafe { self.cell.get_by_id(pair).map(|ptr| ptr.deref::<R>()) }
+    }
+
+    /// Returns an iterator over every relationship `R` of the current entity, one per target.
+    ///
+    /// Only a [non-exclusive](crate::relationship::Fragmentation::NonExclusive) relationship can
+    /// yield more than one value.
+    #[inline]
+    pub fn relationships<R: Relationship>(&self) -> impl Iterator<Item = &'w R> + use<'w, R> {
+        let cell = self.cell;
+        let pairs = if R::FRAGMENTATION.is_fragmenting() {
+            cell.world()
+                .components()
+                .get_id(TypeId::of::<R>())
+                .map_or(&[][..], |relationship| {
+                    cell.archetype().pairs_of(relationship)
+                })
+        } else {
+            &[]
+        };
+        let unfragmented = if R::FRAGMENTATION.is_fragmenting() {
+            None
+        } else {
+            self.get::<R>()
+        };
+        pairs
+            .iter()
+            .map(move |&pair| {
+                // SAFETY:
+                // - We have read-only access to all components of this entity.
+                // - The entity has `pair`, a pair of `R`, which stores values of `R`.
+                unsafe {
+                    cell.get_by_id(pair)
+                        .expect("the entity has the pair")
+                        .deref::<R>()
+                }
+            })
+            .chain(unfragmented)
     }
 
     /// Gets access to the component of type `T` for the current entity,

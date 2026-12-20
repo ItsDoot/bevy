@@ -9,11 +9,14 @@ use crate::{
         QueryContiguousIter, QueryContiguousParIter, QueryData, QueryEntityError, QueryFilter,
         QueryIter, QueryManyIter, QueryManyUniqueIter, QueryNotDenseError, QueryParIter,
         QueryParManyIter, QueryParManyUniqueIter, QuerySingleError, QueryState, ROQueryItem,
-        ReadOnlyQueryData, SingleEntityQueryData,
+        ReadOnlyQueryData, RelatedEntities, SingleEntityQueryData,
     },
+    relationship::Relationship,
     world::unsafe_world_cell::UnsafeWorldCell,
 };
 use core::{
+    any::TypeId,
+    iter::FusedIterator,
     marker::PhantomData,
     mem::MaybeUninit,
     ops::{Deref, DerefMut},
@@ -1179,6 +1182,81 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
                 self.this_run,
             )
         }
+    }
+
+    /// Returns an [`Iterator`] over the query items of the entities related to `target` through
+    /// the [fragmenting](crate::relationship::Fragmentation) relationship `R`.
+    ///
+    /// Only the archetypes that contain the pair of `R` and `target` are visited, so this does not
+    /// look at entities related to other targets.
+    ///
+    /// For a relationship that is not fragmenting, this yields nothing: use
+    /// [`Query::iter_many`] with the target's
+    /// [`RelationshipTarget`](crate::relationship::RelationshipTarget) instead.
+    #[inline]
+    pub fn iter_related<R: Relationship>(
+        &self,
+        target: Entity,
+    ) -> impl FusedIterator<Item = ROQueryItem<'_, 's, D>> {
+        self.as_readonly().iter_related_inner::<R>(target)
+    }
+
+    /// Returns an iterator over the query items of the entities related to `target` through
+    /// the [fragmenting](crate::relationship::Fragmentation) relationship `R`.
+    ///
+    /// See [`Query::iter_related`].
+    #[inline]
+    pub fn iter_related_mut<R: Relationship>(
+        &mut self,
+        target: Entity,
+    ) -> impl FusedIterator<Item = D::Item<'_, 's>>
+    where
+        D: IterQueryData,
+    {
+        self.reborrow().iter_related_inner::<R>(target)
+    }
+
+    /// Returns an iterator over the query items of the entities related to `target` through
+    /// the [fragmenting](crate::relationship::Fragmentation) relationship `R`.
+    /// This consumes the [`Query`] to return results with the actual "inner" world lifetime.
+    ///
+    /// See [`Query::iter_related`].
+    #[inline]
+    pub fn iter_related_inner<R: Relationship>(
+        self,
+        target: Entity,
+    ) -> impl FusedIterator<Item = D::Item<'w, 's>>
+    where
+        D: IterQueryData,
+    {
+        let components = self.world.components();
+        let archetypes = self.world.archetypes();
+        let archetype_ids = components
+            .get_id(TypeId::of::<R>())
+            .and_then(|relationship| components.get_pair_id(relationship, target))
+            .and_then(|pair| archetypes.component_index().get(&pair))
+            .map(|records| {
+                records
+                    .keys()
+                    .copied()
+                    .filter(|id| self.state.matched_archetypes.contains(id.index()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let entities = RelatedEntities::new(archetypes, archetype_ids);
+        // SAFETY: `self.world` has permission to access the required components.
+        let iter = unsafe {
+            QueryManyUniqueIter::new(
+                self.world,
+                self.state,
+                entities,
+                self.last_run,
+                self.this_run,
+            )
+        };
+        // Entities in matched archetypes only fail to match non-archetypal filters, such as
+        // `Changed`, and are skipped like in `Query::iter`.
+        iter.filter_map(Result::ok)
     }
 
     /// Returns an [`Iterator`] over the query items.

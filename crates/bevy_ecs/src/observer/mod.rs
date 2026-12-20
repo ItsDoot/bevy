@@ -461,6 +461,7 @@ impl World {
                                 if archetype.contains(*component) {
                                     let no_longer_observed = archetype
                                         .iter_components()
+                                        .chain(archetype.relationships().iter().copied())
                                         .all(|id| !cache.component_observers.contains_key(&id));
 
                                     if no_longer_observed {

@@ -1,6 +1,7 @@
 use alloc::vec::Vec;
 use bevy_ptr::{ConstNonNull, MovingPtr};
 use core::ptr::NonNull;
+use smallvec::SmallVec;
 
 use crate::{
     archetype::{
@@ -9,7 +10,7 @@ use crate::{
     },
     bundle::{ArchetypeMoveType, Bundle, BundleId, BundleInfo, DynamicBundle, InsertMode},
     change_detection::{MaybeLocation, Tick},
-    component::{Components, StorageType},
+    component::{ComponentId, Components, StorageType},
     entity::{Entities, Entity, EntityLocation},
     event::GlobalTrigger,
     observer::Observers,
@@ -30,6 +31,9 @@ pub(crate) struct BundleInserter<'w> {
 }
 
 impl<'w> BundleInserter<'w> {
+    /// Creates a [`BundleInserter`] for inserting `bundle`, or bundles of the same type that relate
+    /// to the same targets through any fragmenting relationships.
+    ///
     /// # Safety
     /// - `archetype_id` must correspond to a valid archetype in `world`.
     #[inline]
@@ -37,14 +41,20 @@ impl<'w> BundleInserter<'w> {
         world: &'w mut World,
         archetype_id: ArchetypeId,
         change_tick: Tick,
+        bundle: &T,
+        insert_mode: InsertMode,
     ) -> Self {
         let bundle_id = world.register_bundle_info::<T>();
+        let pairs = world.bundle_fragment_pairs(bundle_id, archetype_id, bundle, insert_mode);
 
         // SAFETY: We just ensured this bundle exists
-        unsafe { Self::new_with_id(world, archetype_id, bundle_id, change_tick) }
+        unsafe { Self::new_with_id(world, archetype_id, bundle_id, change_tick, &pairs) }
     }
 
     /// Creates a new [`BundleInserter`].
+    ///
+    /// `pairs` must hold the pair id to insert for each fragmenting relationship of the bundle,
+    /// as returned by [`World::bundle_fragment_pairs`], and be empty if there are none.
     ///
     /// # Safety
     /// - `bundle_id` must correspond to an existing bundle in `world`.
@@ -55,6 +65,7 @@ impl<'w> BundleInserter<'w> {
         archetype_id: ArchetypeId,
         bundle_id: BundleId,
         change_tick: Tick,
+        pairs: &[ComponentId],
     ) -> Self {
         // SAFETY: bundle exists per precondition
         let bundle_info = unsafe { world.bundles.get_unchecked(bundle_id) };
@@ -67,6 +78,7 @@ impl<'w> BundleInserter<'w> {
                 &world.observers,
                 archetype_id,
                 change_tick,
+                pairs,
             )
         };
 
@@ -79,14 +91,14 @@ impl<'w> BundleInserter<'w> {
                 .get_maybe_disjoint_mut(archetype_id, new_archetype_id)
         };
 
-        // SAFETY: The edge is assured to be initialized when we called insert_bundle_into_archetype
-        let archetype_after_insert = unsafe {
-            archetype
-                .edges()
-                .get_archetype_after_bundle_insert_internal(bundle_id)
-                .unwrap_unchecked()
-                .into()
+        let edges = archetype.edges();
+        let archetype_after_insert = if pairs.is_empty() {
+            edges.get_archetype_after_bundle_insert_internal(bundle_id)
+        } else {
+            edges.get_archetype_after_fragmented_bundle_insert_internal(bundle_id, pairs)
         };
+        // SAFETY: The edge is assured to be initialized when we called insert_bundle_into_archetype
+        let archetype_after_insert = unsafe { archetype_after_insert.unwrap_unchecked().into() };
 
         let archetype_move_type = if let Some(new_archetype) = new_archetype {
             if archetype.table_id() == new_archetype.table_id() {
@@ -172,6 +184,35 @@ impl<'w> BundleInserter<'w> {
                     &mut archetype_after_insert.existing(),
                     caller,
                     relationship_hook_mode,
+                );
+            }
+
+            // Pairs of exclusive relationships that are being replaced by a pair with a new
+            // target are removed from the entity.
+            let replaced = archetype_after_insert.replaced();
+            if !replaced.is_empty() {
+                let archetype = archetype.as_ref();
+                let new_archetype = match archetype_move_type {
+                    ArchetypeMoveType::SameArchetype => archetype,
+                    ArchetypeMoveType::NewArchetypeSameTable { new_archetype }
+                    | ArchetypeMoveType::NewArchetypeNewTable { new_archetype, .. } => {
+                        new_archetype.as_ref()
+                    }
+                };
+                deferred_world.trigger_on_discard(
+                    archetype,
+                    Some(new_archetype),
+                    entity,
+                    &mut &*replaced,
+                    caller,
+                    relationship_hook_mode,
+                );
+                deferred_world.trigger_on_remove(
+                    archetype,
+                    Some(new_archetype),
+                    entity,
+                    &mut &*replaced,
+                    caller,
                 );
             }
         }
@@ -478,6 +519,24 @@ impl<'w> BundleInserter<'w> {
         }
     }
 
+    /// Returns the pair id to insert for each fragmenting relationship in `bundle`. See
+    /// [`World::bundle_fragment_pairs`].
+    #[inline]
+    pub(crate) fn fragment_pairs<T: DynamicBundle>(
+        &mut self,
+        archetype_id: ArchetypeId,
+        bundle: &T,
+        insert_mode: InsertMode,
+    ) -> SmallVec<[ComponentId; 2]> {
+        // SAFETY: No outstanding references to self.world. Computing pairs only reads archetypes
+        // and bundles and registers pairs in `Components`, which cannot invalidate our internal
+        // pointers.
+        let world = unsafe { self.world.world_mut() };
+        // SAFETY: bundle_info is valid for the lifetime of the inserter.
+        let bundle_id = unsafe { self.bundle_info.as_ref() }.id();
+        world.bundle_fragment_pairs(bundle_id, archetype_id, bundle, insert_mode)
+    }
+
     #[inline]
     pub(crate) fn entities(&mut self) -> &mut Entities {
         // SAFETY: No outstanding references to self.world, changes to entities cannot invalidate our internal pointers
@@ -489,6 +548,9 @@ impl BundleInfo {
     /// Inserts a bundle into the given archetype and returns the resulting archetype and whether a new archetype was created.
     /// This could be the same [`ArchetypeId`], in the event that inserting the given bundle
     /// does not result in an [`Archetype`] change.
+    ///
+    /// `pairs` must hold the pair id to insert for each fragmenting relationship of the bundle,
+    /// as returned by [`BundleInfo::fragment_pairs`], and be empty if there are none.
     ///
     /// Results are cached in the [`Archetype`] graph to avoid redundant work.
     ///
@@ -502,11 +564,22 @@ impl BundleInfo {
         observers: &Observers,
         archetype_id: ArchetypeId,
         change_tick: Tick,
+        pairs: &[ComponentId],
     ) -> (ArchetypeId, bool) {
-        if let Some(archetype_after_insert_id) = archetypes[archetype_id]
-            .edges()
-            .get_archetype_after_bundle_insert(self.id)
-        {
+        assert_eq!(
+            pairs.len(),
+            self.fragmenting.len(),
+            "a pair id must be given for each fragmenting relationship in the bundle"
+        );
+        let edges = archetypes[archetype_id].edges();
+        let cached = if pairs.is_empty() {
+            edges.get_archetype_after_bundle_insert(self.id)
+        } else {
+            edges
+                .get_archetype_after_fragmented_bundle_insert_internal(self.id, pairs)
+                .map(|after| after.archetype_id)
+        };
+        if let Some(archetype_after_insert_id) = cached {
             return (archetype_after_insert_id, false);
         }
         let mut new_table_components = Vec::new();
@@ -515,9 +588,28 @@ impl BundleInfo {
         let mut added_required_components = Vec::new();
         let mut added = Vec::new();
         let mut existing = Vec::new();
+        let mut replaced = Vec::new();
+        let mut storage_ids = (!pairs.is_empty()).then(|| self.explicit_components().to_vec());
 
-        let current_archetype = &mut archetypes[archetype_id];
-        for component_id in self.iter_explicit_components() {
+        let current_archetype = &archetypes[archetype_id];
+        let mut fragmenting = self.fragmenting.iter().zip(pairs).peekable();
+        for (index, mut component_id) in self.iter_explicit_components().enumerate() {
+            if let Some((fragmenting, &pair)) =
+                fragmenting.next_if(|(fragmenting, _)| fragmenting.index == index)
+            {
+                if fragmenting.exclusive {
+                    replaced.extend(
+                        current_archetype
+                            .pairs_of(component_id)
+                            .iter()
+                            .filter(|&&old| old != pair),
+                    );
+                }
+                if let Some(storage_ids) = &mut storage_ids {
+                    storage_ids[index] = pair;
+                }
+                component_id = pair;
+            }
             if current_archetype.contains(component_id) {
                 bundle_status.push(ComponentStatus::Existing);
                 existing.push(component_id);
@@ -550,16 +642,23 @@ impl BundleInfo {
             }
         }
 
-        if new_table_components.is_empty() && new_sparse_set_components.is_empty() {
-            let edges = current_archetype.edges_mut();
+        let storage_ids = storage_ids.map(Vec::into_boxed_slice);
+        if new_table_components.is_empty()
+            && new_sparse_set_components.is_empty()
+            && replaced.is_empty()
+        {
             // The archetype does not change when we insert this bundle.
-            edges.cache_archetype_after_bundle_insert(
+            archetypes.cache_archetype_after_bundle_insert(
+                archetype_id,
                 self.id,
+                pairs,
                 archetype_id,
                 bundle_status,
                 added_required_components,
                 added,
                 existing,
+                storage_ids,
+                replaced,
             );
             (archetype_id, false)
         } else {
@@ -569,12 +668,18 @@ impl BundleInfo {
             // The archetype changes when we insert this bundle. Prepare the new archetype and storages.
             {
                 let current_archetype = &archetypes[archetype_id];
-                table_components = if new_table_components.is_empty() {
+                // Replaced pairs are always table components, as fragmenting relationships
+                // must use table storage.
+                table_components = if new_table_components.is_empty() && replaced.is_empty() {
                     // If there are no new table components, we can keep using this table.
                     table_id = current_archetype.table_id();
                     current_archetype.table_components().collect()
                 } else {
-                    new_table_components.extend(current_archetype.table_components());
+                    new_table_components.extend(
+                        current_archetype
+                            .table_components()
+                            .filter(|id| !replaced.contains(id)),
+                    );
                     // Sort to ignore order while hashing.
                     new_table_components.sort_unstable();
                     // SAFETY: all component ids in `new_table_components` exist
@@ -610,16 +715,18 @@ impl BundleInfo {
             };
 
             // Add an edge from the old archetype to the new archetype.
-            archetypes[archetype_id]
-                .edges_mut()
-                .cache_archetype_after_bundle_insert(
-                    self.id,
-                    new_archetype_id,
-                    bundle_status,
-                    added_required_components,
-                    added,
-                    existing,
-                );
+            archetypes.cache_archetype_after_bundle_insert(
+                archetype_id,
+                self.id,
+                pairs,
+                new_archetype_id,
+                bundle_status,
+                added_required_components,
+                added,
+                existing,
+                storage_ids,
+                replaced,
+            );
             (new_archetype_id, is_new_created)
         }
     }

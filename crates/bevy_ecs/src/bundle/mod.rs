@@ -77,7 +77,7 @@ use crate::{
     component::{ComponentId, Components, ComponentsRegistrator, StorageType},
     world::EntityWorldMut,
 };
-use bevy_ptr::OwningPtr;
+use bevy_ptr::{OwningPtr, Ptr};
 
 /// The `Bundle` trait enables insertion and removal of [`Component`]s from an entity.
 ///
@@ -268,6 +268,21 @@ pub trait DynamicBundle: Sized {
         ptr: MovingPtr<'_, Self>,
         func: &mut impl FnMut(StorageType, OwningPtr<'_>),
     );
+
+    /// Calls `func` with a pointer to each component in the bundle, without moving them, in the
+    /// same order as [`DynamicBundle::get_components`].
+    ///
+    /// This is used to read the targets of [fragmenting](crate::relationship::Fragmentation)
+    /// relationships before the bundle is inserted, since they decide the entity's archetype. It is
+    /// only called for bundles that contain a fragmenting relationship. The default implementation
+    /// panics; bundles that can contain fragmenting relationships must override it.
+    fn component_ptrs(&self, func: &mut impl FnMut(Ptr<'_>)) {
+        let _ = func;
+        panic!(
+            "`{}` contains a fragmenting relationship, but does not implement `DynamicBundle::component_ptrs`",
+            core::any::type_name::<Self>()
+        );
+    }
 
     /// Applies the after-effects of spawning this bundle.
     ///

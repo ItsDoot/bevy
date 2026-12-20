@@ -9,6 +9,14 @@ use bevy_ptr::{OwningPtr, Ptr};
 use core::{cell::UnsafeCell, hash::Hash, marker::PhantomData, num::NonZero, panic::Location};
 use nonmax::{NonMaxU32, NonMaxUsize};
 
+/// Indices at or above this value are stored in a sorted overflow list instead of
+/// the directly-indexed array.
+///
+/// This lets [`SparseArray`] and friends hold keys with the high bit set, such as
+/// [relationship pair](crate::component::ComponentId::is_pair) ids, without allocating
+/// an array that spans the whole index range.
+pub(crate) const SPARSE_OVERFLOW_THRESHOLD: usize = 1 << (usize::BITS - 1);
+
 /// A map from `I` to `V` implemented as a `Vec<Option<V>>`.
 ///
 /// The key type, `I`, must implement [`SparseSetIndex`]
@@ -19,9 +27,13 @@ use nonmax::{NonMaxU32, NonMaxUsize};
 ///
 /// However, it may use a lot of excess memory if the
 /// values are large or the set is sparsely populated.
+///
+/// Keys whose index is at or above [`SPARSE_OVERFLOW_THRESHOLD`] are kept in a
+/// sorted list and looked up with a binary search.
 #[derive(Debug)]
 pub(crate) struct SparseArray<I, V = I> {
     values: Vec<Option<V>>,
+    overflow: Vec<(usize, V)>,
     marker: PhantomData<I>,
 }
 
@@ -39,10 +51,13 @@ pub(crate) struct SparseArray<I, V = I> {
 ///
 /// However, it may use a lot of excess memory if the
 /// values are large or the set is sparsely populated.
-
+///
+/// Keys whose index is at or above [`SPARSE_OVERFLOW_THRESHOLD`] are kept in a
+/// sorted list and looked up with a binary search.
 #[derive(Debug)]
 pub(crate) struct ImmutableSparseArray<I, V = I> {
     values: Box<[Option<V>]>,
+    overflow: Box<[(usize, V)]>,
     marker: PhantomData<I>,
 }
 
@@ -57,9 +72,22 @@ impl<I, V> SparseArray<I, V> {
     pub const fn new() -> Self {
         Self {
             values: Vec::new(),
+            overflow: Vec::new(),
             marker: PhantomData,
         }
     }
+}
+
+#[inline]
+fn overflow_get<V>(overflow: &[(usize, V)], index: usize) -> Option<&V> {
+    if overflow.is_empty() {
+        return None;
+    }
+    overflow
+        .binary_search_by_key(&index, |(key, _)| *key)
+        .ok()
+        // SAFETY: `binary_search_by_key` returned an in-bounds index.
+        .map(|i| unsafe { &overflow.get_unchecked(i).1 })
 }
 
 macro_rules! impl_sparse_array {
@@ -68,8 +96,7 @@ macro_rules! impl_sparse_array {
             /// Returns `true` if the collection contains a value for the specified `index`.
             #[inline]
             pub fn contains(&self, index: I) -> bool {
-                let index = index.sparse_set_index();
-                self.values.get(index).is_some_and(Option::is_some)
+                self.get(index).is_some()
             }
 
             /// Returns a reference to the value at `index`.
@@ -78,7 +105,10 @@ macro_rules! impl_sparse_array {
             #[inline]
             pub fn get(&self, index: I) -> Option<&V> {
                 let index = index.sparse_set_index();
-                self.values.get(index).and_then(Option::as_ref)
+                match self.values.get(index) {
+                    Some(value) => value.as_ref(),
+                    None => overflow_get(&self.overflow, index),
+                }
             }
         }
     };
@@ -98,6 +128,13 @@ impl<I: SparseSetIndex, V> SparseArray<I, V> {
     #[inline]
     pub fn insert(&mut self, index: I, value: V) {
         let index = index.sparse_set_index();
+        if index >= SPARSE_OVERFLOW_THRESHOLD {
+            match self.overflow.binary_search_by_key(&index, |(key, _)| *key) {
+                Ok(i) => self.overflow[i].1 = value,
+                Err(i) => self.overflow.insert(i, (index, value)),
+            }
+            return;
+        }
         if index >= self.values.len() {
             self.values.resize_with(index + 1, || None);
         }
@@ -110,6 +147,13 @@ impl<I: SparseSetIndex, V> SparseArray<I, V> {
     #[inline]
     pub fn get_mut(&mut self, index: I) -> Option<&mut V> {
         let index = index.sparse_set_index();
+        if index >= SPARSE_OVERFLOW_THRESHOLD {
+            return self
+                .overflow
+                .binary_search_by_key(&index, |(key, _)| *key)
+                .ok()
+                .map(|i| &mut self.overflow[i].1);
+        }
         self.values.get_mut(index).and_then(Option::as_mut)
     }
 
@@ -119,18 +163,27 @@ impl<I: SparseSetIndex, V> SparseArray<I, V> {
     #[inline]
     pub fn remove(&mut self, index: I) -> Option<V> {
         let index = index.sparse_set_index();
+        if index >= SPARSE_OVERFLOW_THRESHOLD {
+            return self
+                .overflow
+                .binary_search_by_key(&index, |(key, _)| *key)
+                .ok()
+                .map(|i| self.overflow.remove(i).1);
+        }
         self.values.get_mut(index).and_then(Option::take)
     }
 
     /// Removes all of the values stored within.
     pub fn clear(&mut self) {
         self.values.clear();
+        self.overflow.clear();
     }
 
     /// Converts the [`SparseArray`] into an immutable variant.
     pub(crate) fn into_immutable(self) -> ImmutableSparseArray<I, V> {
         ImmutableSparseArray {
             values: self.values.into_boxed_slice(),
+            overflow: self.overflow.into_boxed_slice(),
             marker: PhantomData,
         }
     }
@@ -141,11 +194,19 @@ impl<I: SparseSetIndex, V> SparseArray<I, V> {
     /// which may be slow even if the array is sparsely populated.
     #[inline]
     pub(crate) fn iter(&self) -> impl Iterator<Item = (I, &V)> {
-        self.values.iter().enumerate().filter_map(|(index, value)| {
-            value
-                .as_ref()
-                .map(|value| (SparseSetIndex::get_sparse_set_index(index), value))
-        })
+        self.values
+            .iter()
+            .enumerate()
+            .filter_map(|(index, value)| {
+                value
+                    .as_ref()
+                    .map(|value| (SparseSetIndex::get_sparse_set_index(index), value))
+            })
+            .chain(
+                self.overflow
+                    .iter()
+                    .map(|(index, value)| (SparseSetIndex::get_sparse_set_index(*index), value)),
+            )
     }
 }
 

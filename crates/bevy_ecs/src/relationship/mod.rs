@@ -25,6 +25,55 @@ use crate::{
 };
 use log::warn;
 
+/// How a [`Relationship`] is stored, set by [`Relationship::FRAGMENTATION`].
+///
+/// A fragmenting relationship makes its target part of the entity's archetype, in the way
+/// a component type is: entities related to different targets are stored in different archetypes
+/// and tables. Each (relationship, target) pair is given its own [`ComponentId`], a *pair id*
+/// (see [`ComponentId::is_pair`]).
+///
+/// This keeps the sources of each target together in memory, and lets queries find the
+/// entities related to a target by looking up archetypes, without visiting other entities (see
+/// [`QueryState::iter_related`](crate::query::QueryState::iter_related)). In exchange, every
+/// distinct target creates archetypes and tables, which costs memory and makes queries
+/// that match all targets visit more tables. It suits relationships with few targets and many
+/// sources per target, and is a poor fit for relationships such as [`ChildOf`](crate::hierarchy::ChildOf)
+/// in deep hierarchies with few children per parent.
+///
+/// Archetypes and tables for a target are removed once the target is despawned and no entity
+/// relates to it anymore.
+///
+/// Fragmenting relationships must be immutable and use [`StorageType::Table`](crate::component::StorageType::Table).
+/// They cannot be required components, since a required component's target is not known when the
+/// destination archetype is chosen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Fragmentation {
+    /// The relationship is stored like any other component: all sources share archetypes
+    /// regardless of their target.
+    #[default]
+    NonFragmenting,
+    /// Each target gets its own archetypes. An entity has at most one target: inserting the
+    /// relationship with a new target replaces the old one.
+    Exclusive,
+    /// Each target gets its own archetypes, and an entity can relate to many targets at once:
+    /// inserting the relationship with a new target adds it next to the existing ones.
+    ///
+    /// Reading the relationship as a plain component (for example with `&R` in a query or
+    /// [`EntityRef::get`](crate::world::EntityRef::get)) returns one of the entity's pairs; use
+    /// [`EntityRef::get_related`](crate::world::EntityRef::get_related) or
+    /// [`EntityRef::relationships`](crate::world::EntityRef::relationships) to read a specific
+    /// pair or all of them.
+    NonExclusive,
+}
+
+impl Fragmentation {
+    /// Returns `true` for [`Fragmentation::Exclusive`] and [`Fragmentation::NonExclusive`].
+    #[inline]
+    pub const fn is_fragmenting(self) -> bool {
+        !matches!(self, Fragmentation::NonFragmenting)
+    }
+}
+
 /// A [`Component`] on a "source" [`Entity`] that references another target [`Entity`], creating a "relationship" between them. Every [`Relationship`]
 /// has a corresponding [`RelationshipTarget`] type (and vice-versa), which exists on the "target" entity of a relationship and contains the list of all
 /// "source" entities that relate to the given "target".
@@ -126,6 +175,12 @@ pub trait Relationship: Component + Sized {
     /// points to itself.
     const ALLOW_SELF_REFERENTIAL: bool = false;
 
+    /// Whether entities with this relationship are split into separate archetypes by target.
+    ///
+    /// See [`Fragmentation`] for the trade-offs. Set with `#[relationship(fragmenting)]` or
+    /// `#[relationship(fragmenting, non_exclusive)]`.
+    const FRAGMENTATION: Fragmentation = Fragmentation::NonFragmenting;
+
     /// Gets the [`Entity`] ID of the related entity.
     fn get(&self) -> Entity;
 
@@ -151,9 +206,9 @@ pub trait Relationship: Component + Sized {
         mut world: DeferredWorld,
         HookContext {
             entity,
+            component_id,
             caller,
             relationship_hook_mode,
-            ..
         }: HookContext,
     ) {
         match relationship_hook_mode {
@@ -165,7 +220,7 @@ pub trait Relationship: Component + Sized {
                 }
             }
         }
-        let target_entity = world.entity(entity).get::<Self>().unwrap().get();
+        let target_entity = Self::hook_target(&world, entity, component_id);
         if !Self::ALLOW_SELF_REFERENTIAL && target_entity == entity {
             warn!(
                 "{}The {}({target_entity:?}) relationship on entity {entity:?} points to itself. The invalid {} relationship has been removed.\nIf this is intended behavior self-referential relations can be enabled with the allow_self_referential attribute: #[relationship(allow_self_referential)]",
@@ -173,7 +228,7 @@ pub trait Relationship: Component + Sized {
                 DebugName::type_name::<Self>(),
                 DebugName::type_name::<Self>()
             );
-            world.commands().entity(entity).remove::<Self>();
+            Self::remove_from(&mut world.commands().entity(entity), target_entity);
             return;
         }
         // For one-to-one relationships, remove existing relationship before adding new one
@@ -188,7 +243,14 @@ pub trait Relationship: Component + Sized {
             });
 
         if let Some(current_source) = current_source_to_remove {
-            world.commands().entity(current_source).try_remove::<Self>();
+            if Self::FRAGMENTATION.is_fragmenting() {
+                world
+                    .commands()
+                    .entity(current_source)
+                    .try_remove_pair::<Self>(target_entity);
+            } else {
+                world.commands().entity(current_source).try_remove::<Self>();
+            }
         }
 
         if let Ok(mut entity_commands) = world.commands().get_entity(target_entity) {
@@ -210,7 +272,27 @@ pub trait Relationship: Component + Sized {
                 DebugName::type_name::<Self>(),
                 DebugName::type_name::<Self>()
             );
-            world.commands().entity(entity).remove::<Self>();
+            Self::remove_from(&mut world.commands().entity(entity), target_entity);
+        }
+    }
+
+    /// Returns the target of the relationship value a hook runs for.
+    #[doc(hidden)]
+    fn hook_target(world: &DeferredWorld, entity: Entity, component_id: ComponentId) -> Entity {
+        // The hooks of a fragmenting relationship run for its pairs, which store the target.
+        match world.components().get_pair(component_id) {
+            Some((_, target)) => target,
+            None => world.entity(entity).get::<Self>().unwrap().get(),
+        }
+    }
+
+    /// Queues removal of the relationship to `target` from an entity.
+    #[doc(hidden)]
+    fn remove_from(commands: &mut crate::system::EntityCommands, target: Entity) {
+        if Self::FRAGMENTATION.is_fragmenting() {
+            commands.remove_pair::<Self>(target);
+        } else {
+            commands.remove::<Self>();
         }
     }
 
@@ -220,6 +302,7 @@ pub trait Relationship: Component + Sized {
         mut world: DeferredWorld,
         HookContext {
             entity,
+            component_id,
             relationship_hook_mode,
             ..
         }: HookContext,
@@ -233,7 +316,7 @@ pub trait Relationship: Component + Sized {
                 }
             }
         }
-        let target_entity = world.entity(entity).get::<Self>().unwrap().get();
+        let target_entity = Self::hook_target(&world, entity, component_id);
         if let Ok(mut target_entity_mut) = world.get_entity_mut(target_entity)
             && let Some(mut relationship_target) =
                 target_entity_mut.get_mut::<Self::RelationshipTarget>()
@@ -320,9 +403,15 @@ pub trait RelationshipTarget: Component<Mutability = Mutable> + Sized {
         let (entities, mut commands) = world.entities_and_commands();
         let relationship_target = entities.get(entity).unwrap().get::<Self>().unwrap();
         for source_entity in relationship_target.iter() {
-            commands
-                .entity(source_entity)
-                .try_remove::<Self::Relationship>();
+            if Self::Relationship::FRAGMENTATION.is_fragmenting() {
+                commands
+                    .entity(source_entity)
+                    .try_remove_pair::<Self::Relationship>(entity);
+            } else {
+                commands
+                    .entity(source_entity)
+                    .try_remove::<Self::Relationship>();
+            }
         }
     }
 
@@ -381,10 +470,32 @@ pub fn clone_relationship_target<T: RelationshipTarget>(
             context.queue_entity_clone(entity);
         }
     } else if context.moving() {
+        let source = context.source();
         let target = context.target();
         let collection = cloned.collection_mut_risky();
         for entity in component.iter() {
             collection.add(entity);
+            if T::Relationship::FRAGMENTATION.is_fragmenting() {
+                // The pair is replaced, since the target decides the archetype.
+                context.queue_deferred(move |world, _mapper| {
+                    let Ok(mut entity) = world.get_entity_mut(entity) else {
+                        return;
+                    };
+                    if let Some(mut relationship) = entity
+                        .take_pair_with_relationship_hook_mode::<T::Relationship>(
+                            source,
+                            RelationshipHookMode::Skip,
+                        )
+                    {
+                        relationship.set_risky(target);
+                        entity.insert_with_relationship_hook_mode(
+                            relationship,
+                            RelationshipHookMode::Skip,
+                        );
+                    }
+                });
+                continue;
+            }
             context.queue_deferred(move |world, _mapper| {
                 // We don't want relationships hooks to run because we are manually constructing the collection here
                 _ = DeferredWorld::from(world)
@@ -540,6 +651,8 @@ pub enum RelationshipAccessorInitializer {
         linked_spawn: bool,
         /// Value of [`Relationship::ALLOW_SELF_REFERENTIAL`] of this [`Relationship`].
         allow_self_referential: bool,
+        /// Value of [`Relationship::FRAGMENTATION`] of this [`Relationship`].
+        fragmentation: Fragmentation,
         /// Getter for [`ComponentId`] of the [`RelationshipTarget`] counterpart.
         /// Should return `None` if [`RelationshipTarget`] isn't registered yet.
         relationship_target_getter: Arc<dyn Fn(&Components) -> Option<ComponentId>>,
@@ -569,12 +682,14 @@ impl core::fmt::Debug for RelationshipAccessorInitializer {
                 entity_field_offset,
                 linked_spawn,
                 allow_self_referential,
+                fragmentation,
                 relationship_target_getter: _,
             } => f
                 .debug_struct("Relationship")
                 .field("entity_field_offset", entity_field_offset)
                 .field("linked_spawn", linked_spawn)
                 .field("allow_self_referential", allow_self_referential)
+                .field("fragmentation", fragmentation)
                 .finish(),
             Self::RelationshipTarget {
                 iter,
@@ -633,6 +748,26 @@ impl MaybeRelationshipAccessor {
         }
     }
 
+    /// Returns the [`Fragmentation`] of a [`Relationship`] component, whether or not the accessor
+    /// is initialized. Returns [`Fragmentation::NonFragmenting`] for other components.
+    pub(crate) fn fragmentation(&self) -> Fragmentation {
+        match self {
+            MaybeRelationshipAccessor::Accessor(RelationshipAccessor::Relationship {
+                fragmentation,
+                ..
+            }) => *fragmentation,
+            MaybeRelationshipAccessor::Initializer(initializer) => match **initializer {
+                RelationshipAccessorInitializer::Relationship { fragmentation, .. } => {
+                    fragmentation
+                }
+                RelationshipAccessorInitializer::RelationshipTarget { .. } => {
+                    Fragmentation::NonFragmenting
+                }
+            },
+            _ => Fragmentation::NonFragmenting,
+        }
+    }
+
     /// Returns the source iterator function of a [`RelationshipTarget`] component, whether or not
     /// the accessor is initialized.
     ///
@@ -679,6 +814,7 @@ impl MaybeRelationshipAccessor {
                 entity_field_offset,
                 linked_spawn,
                 allow_self_referential,
+                fragmentation,
                 ref relationship_target_getter,
             } => {
                 let relationship_target = mapper(relationship_target_getter.as_ref())?;
@@ -686,6 +822,7 @@ impl MaybeRelationshipAccessor {
                     entity_field_offset,
                     linked_spawn,
                     allow_self_referential,
+                    fragmentation,
                     relationship_target,
                 }
             }
@@ -731,6 +868,8 @@ pub enum RelationshipAccessor {
         linked_spawn: bool,
         /// Value of [`Relationship::ALLOW_SELF_REFERENTIAL`] of this [`Relationship`].
         allow_self_referential: bool,
+        /// Value of [`Relationship::FRAGMENTATION`] of this [`Relationship`].
+        fragmentation: Fragmentation,
         /// [`ComponentId`] of the [`RelationshipTarget`] counterpart.
         relationship_target: ComponentId,
     },
@@ -811,6 +950,7 @@ impl<C> ComponentRelationshipAccessor<C> {
                 entity_field_offset,
                 linked_spawn: C::RelationshipTarget::LINKED_SPAWN,
                 allow_self_referential: C::ALLOW_SELF_REFERENTIAL,
+                fragmentation: C::FRAGMENTATION,
                 relationship_target_getter: Arc::from(getter),
             },
             phantom: Default::default(),
@@ -837,6 +977,9 @@ impl<C> ComponentRelationshipAccessor<C> {
         }
     }
 }
+
+#[cfg(test)]
+mod fragmenting_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1192,10 +1335,12 @@ mod tests {
                 linked_spawn,
                 allow_self_referential,
                 relationship_target,
+                fragmentation,
             } => {
                 assert_eq!(entity_field_offset, core::mem::offset_of!(Likes, e));
                 assert!(!linked_spawn);
                 assert!(!allow_self_referential);
+                assert_eq!(fragmentation, super::Fragmentation::NonFragmenting);
                 assert_eq!(relationship_target, liked_by_id);
             }
             _ => {

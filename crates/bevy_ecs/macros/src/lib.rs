@@ -177,6 +177,20 @@ pub fn derive_bundle(input: TokenStream) -> TokenStream {
                 )*
             }
 
+            #[allow(unused_variables)]
+            #[inline]
+            fn component_ptrs(
+                &self,
+                func: &mut impl ::core::ops::FnMut(#ecs_path::ptr::Ptr<'_>)
+            ) {
+                #(
+                    <#active_field_types as #ecs_path::bundle::DynamicBundle>::component_ptrs(
+                        &self.#active_field_members,
+                        func
+                    );
+                )*
+            }
+
             #[allow(unused_variables, unused_unsafe)]
             #[allow(non_snake_case, reason = "deconstruct_moving_ptr uses #active_field_locals as a local binding name")]
             #[inline]

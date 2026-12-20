@@ -3,6 +3,7 @@ mod column;
 pub use column::Column;
 
 use crate::{
+    archetype::relationship_pairs,
     change_detection::{AtomicSummaryTick, CheckChangeTicks, ComponentTicks, MaybeLocation, Tick},
     component::{ComponentId, ComponentInfo, Components},
     entity::Entity,
@@ -140,6 +141,7 @@ impl TableRow {
 pub(crate) struct TableBuilder {
     columns: SparseSet<ComponentId, Column>,
     entities: Vec<Entity>,
+    relationships: ImmutableSparseSet<ComponentId, Box<[ComponentId]>>,
 }
 
 impl TableBuilder {
@@ -149,7 +151,19 @@ impl TableBuilder {
         Self {
             columns: SparseSet::with_capacity(column_capacity),
             entities: Vec::with_capacity(capacity),
+            relationships: SparseSet::new().into_immutable(),
         }
+    }
+
+    /// Records the pair ids of each fragmenting relationship among the columns, so that the
+    /// relationship's id can be used to find the column of one of its pairs.
+    #[must_use]
+    pub fn with_relationships(
+        mut self,
+        relationships: ImmutableSparseSet<ComponentId, Box<[ComponentId]>>,
+    ) -> Self {
+        self.relationships = relationships;
+        self
     }
 
     /// Add a new column to the [`Table`].
@@ -186,6 +200,7 @@ impl TableBuilder {
         Table {
             columns: self.columns.into_immutable(),
             entities: self.entities,
+            relationships: self.relationships,
         }
     }
 }
@@ -210,6 +225,8 @@ impl TableBuilder {
 pub struct Table {
     columns: ImmutableSparseSet<ComponentId, Column>,
     entities: Vec<Entity>,
+    /// The pair ids among `columns` of each fragmenting relationship, sorted.
+    relationships: ImmutableSparseSet<ComponentId, Box<[ComponentId]>>,
 }
 
 impl Table {
@@ -377,9 +394,33 @@ impl Table {
     /// Returns `None` if the corresponding component does not belong to the table.
     ///
     /// [`Component`]: crate::component::Component
+    ///
+    /// For a [fragmenting](crate::relationship::Fragmentation) relationship, this returns the
+    /// column of the table's first pair of that relationship.
     #[inline]
     pub fn get_column(&self, component_id: ComponentId) -> Option<&Column> {
-        self.columns.get(component_id)
+        match self.columns.get(component_id) {
+            Some(column) => Some(column),
+            None => self.get_relationship_column(component_id),
+        }
+    }
+
+    #[inline]
+    fn get_relationship_column(&self, relationship: ComponentId) -> Option<&Column> {
+        if self.relationships.len() == 0 {
+            return None;
+        }
+        let pair = *self.relationships.get(relationship)?.first()?;
+        self.columns.get(pair)
+    }
+
+    /// Returns the pair ids among this table's columns of the fragmenting relationship
+    /// `relationship`, sorted. Returns an empty slice if there are none.
+    #[inline]
+    pub fn pairs_of(&self, relationship: ComponentId) -> &[ComponentId] {
+        self.relationships
+            .get(relationship)
+            .map_or(&[], |pairs| &pairs[..])
     }
 
     /// Fetches a mutable reference to the [`Column`] for a given [`Component`] within the
@@ -390,6 +431,10 @@ impl Table {
     /// [`Component`]: crate::component::Component
     #[inline]
     pub(crate) fn get_column_mut(&mut self, component_id: ComponentId) -> Option<&mut Column> {
+        let component_id = match self.relationships.get(component_id) {
+            Some(pairs) if !self.columns.contains(component_id) => *pairs.first()?,
+            _ => component_id,
+        };
         self.columns.get_mut(component_id)
     }
 
@@ -400,7 +445,7 @@ impl Table {
     /// [`Component`]: crate::component::Component
     #[inline]
     pub fn has_column(&self, component_id: ComponentId) -> bool {
-        self.columns.contains(component_id)
+        self.columns.contains(component_id) || self.relationships.contains(component_id)
     }
 
     /// Reserves `additional` elements worth of capacity within the table.
@@ -675,6 +720,8 @@ impl Table {
 pub struct Tables {
     tables: Vec<Table>,
     table_ids: HashMap<Box<[ComponentId]>, TableId>,
+    /// Ids of removed tables, waiting to be reused.
+    free: Vec<TableId>,
 }
 
 impl Default for Tables {
@@ -683,6 +730,7 @@ impl Default for Tables {
         Tables {
             tables: vec![empty_table],
             table_ids: HashMap::default(),
+            free: Vec::new(),
         }
     }
 }
@@ -695,9 +743,11 @@ pub(crate) struct TableMoveResult<'a> {
 
 impl Tables {
     /// Returns the number of [`Table`]s this collection contains
+    ///
+    /// Removed tables are not counted.
     #[inline]
     pub fn len(&self) -> usize {
-        self.tables.len()
+        self.tables.len() - self.free.len()
     }
 
     /// Returns true if this collection contains no [`Table`]s
@@ -744,12 +794,14 @@ impl Tables {
         }
 
         let tables = &mut self.tables;
+        let free = &mut self.free;
         let (_key, value) = self
             .table_ids
             .raw_entry_mut()
             .from_key(component_ids)
             .or_insert_with(|| {
-                let mut table = TableBuilder::with_capacity(0, component_ids.len());
+                let mut table = TableBuilder::with_capacity(0, component_ids.len())
+                    .with_relationships(relationship_pairs(components, component_ids));
                 for component_id in component_ids {
                     table = table.add_column(
                         *component_id,
@@ -757,14 +809,43 @@ impl Tables {
                         change_tick,
                     );
                 }
-                tables.push(table.build());
-                (component_ids.into(), TableId::from_usize(tables.len() - 1))
+                let table = table.build();
+                let id = if let Some(id) = free.pop() {
+                    tables[id.as_usize()] = table;
+                    id
+                } else {
+                    tables.push(table);
+                    TableId::from_usize(tables.len() - 1)
+                };
+                (component_ids.into(), id)
             });
 
         *value
     }
 
+    /// Removes an empty table, making its id available for reuse.
+    ///
+    /// # Panics
+    /// Panics if `table_id` is [`TableId::empty`], or if the table contains entities.
+    pub(crate) fn remove(&mut self, table_id: TableId) {
+        assert_ne!(
+            table_id,
+            TableId::empty(),
+            "the empty table cannot be removed"
+        );
+        let table = &mut self.tables[table_id.as_usize()];
+        assert!(
+            table.is_empty(),
+            "table {table_id:?} cannot be removed while it contains entities"
+        );
+        let table = core::mem::replace(table, TableBuilder::with_capacity(0, 0).build());
+        self.table_ids.remove(table.columns.indices());
+        self.free.push(table_id);
+    }
+
     /// Iterates through all of the tables stored within in [`TableId`] order.
+    ///
+    /// The slots of removed tables hold a table with no columns and no entities.
     pub fn iter(&self) -> core::slice::Iter<'_, Table> {
         self.tables.iter()
     }

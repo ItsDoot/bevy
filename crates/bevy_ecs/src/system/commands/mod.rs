@@ -28,7 +28,7 @@ use crate::{
     message::Message,
     observer::{IntoEntityObserver, IntoObserver},
     query::{QueryData, QueryFilter},
-    relationship::RelationshipHookMode,
+    relationship::{Relationship, RelationshipHookMode},
     resource::Resource,
     schedule::ScheduleLabel,
     system::{
@@ -1819,6 +1819,29 @@ impl<'a> EntityCommands<'a> {
     /// ```
     pub fn try_remove<B: Bundle>(&mut self) -> &mut Self {
         self.queue_silenced(entity_command::remove::<B>())
+    }
+
+    /// Removes the pair of the fragmenting relationship `R` and `target` from the entity, if it
+    /// has it. The entity keeps its other pairs of `R`.
+    ///
+    /// See [`EntityWorldMut::remove_pair`].
+    ///
+    /// # Note
+    ///
+    /// If the entity does not exist when this command is executed,
+    /// the resulting error will be handled by the default error handler.
+    #[track_caller]
+    pub fn remove_pair<R: Relationship>(&mut self, target: Entity) -> &mut Self {
+        self.queue_handled(entity_command::remove_pair::<R>(target), warn)
+    }
+
+    /// Removes the pair of the fragmenting relationship `R` and `target` from the entity, if it
+    /// has it, ignoring the error if the entity does not exist.
+    ///
+    /// See [`EntityWorldMut::remove_pair`].
+    #[track_caller]
+    pub fn try_remove_pair<R: Relationship>(&mut self, target: Entity) -> &mut Self {
+        self.queue_silenced(entity_command::remove_pair::<R>(target))
     }
 
     /// Removes a [`Bundle`] of components from the entity,

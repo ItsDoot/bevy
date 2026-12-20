@@ -1,6 +1,6 @@
 use core::{any::TypeId, iter};
 
-use bevy_ptr::{MovingPtr, OwningPtr};
+use bevy_ptr::{MovingPtr, OwningPtr, Ptr};
 use core::mem::MaybeUninit;
 use variadics_please::all_tuples_enumerated;
 
@@ -48,6 +48,11 @@ impl<C: Component> DynamicBundle for C {
         func: &mut impl FnMut(StorageType, OwningPtr<'_>),
     ) -> Self::Effect {
         func(C::STORAGE_TYPE, OwningPtr::from(ptr));
+    }
+
+    #[inline]
+    fn component_ptrs(&self, func: &mut impl FnMut(Ptr<'_>)) {
+        func(Ptr::from(self));
     }
 
     #[inline]
@@ -146,6 +151,11 @@ macro_rules! tuple_impl {
                 unsafe {
                     $( $name::get_components($alias, func); )*
                 }
+            }
+
+            #[inline(always)]
+            fn component_ptrs(&self, func: &mut impl FnMut(Ptr<'_>)) {
+                $( self.$index.component_ptrs(func); )*
             }
 
             #[allow(

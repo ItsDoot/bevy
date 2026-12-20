@@ -12,7 +12,7 @@ use crate::{
         has_conflicts, QueryAccessError, ReadOnlyQueryData, ReleaseStateQueryData,
         SingleEntityQueryData,
     },
-    relationship::RelationshipHookMode,
+    relationship::{Relationship, RelationshipHookMode},
     resource::{Resource, ResourceEntities},
     storage::{SparseSets, Table},
     system::EntityCommands,
@@ -32,6 +32,7 @@ use core::{
     marker::PhantomData,
     mem::{DropGuard, MaybeUninit},
 };
+use smallvec::SmallVec;
 
 /// A mutable reference to a particular [`Entity`], and the entire world.
 ///
@@ -830,6 +831,30 @@ impl<'w> EntityWorldMut<'w> {
         self.as_readonly().get_by_id(component_ids)
     }
 
+    /// Gets the relationship `R` of the current entity to `target`.
+    ///
+    /// See [`EntityRef::get_related`].
+    ///
+    /// # Panics
+    ///
+    /// If the entity has been despawned while this `EntityWorldMut` is still alive.
+    #[inline]
+    pub fn get_related<R: Relationship>(&self, target: Entity) -> Option<&'_ R> {
+        self.as_readonly().get_related(target)
+    }
+
+    /// Returns an iterator over every relationship `R` of the current entity, one per target.
+    ///
+    /// See [`EntityRef::relationships`].
+    ///
+    /// # Panics
+    ///
+    /// If the entity has been despawned while this `EntityWorldMut` is still alive.
+    #[inline]
+    pub fn relationships<R: Relationship>(&self) -> impl Iterator<Item = &'_ R> + use<'_, R> {
+        self.as_readonly().relationships()
+    }
+
     /// Returns the target entity of the [`Relationship`](crate::relationship::Relationship)
     /// component with the given [`ComponentId`].
     ///
@@ -1116,8 +1141,15 @@ impl<'w> EntityWorldMut<'w> {
         let change_tick = self.world.change_tick();
         // SAFETY:
         // - `location.archetype_id` is part of a valid `EntityLocation`.
-        let mut bundle_inserter =
-            unsafe { BundleInserter::new::<T>(self.world, location.archetype_id, change_tick) };
+        let mut bundle_inserter = unsafe {
+            BundleInserter::new::<T>(
+                self.world,
+                location.archetype_id,
+                change_tick,
+                &bundle,
+                mode,
+            )
+        };
         // SAFETY:
         // - `location` matches current entity and thus must currently exist in the source
         //   archetype for this inserter and its location within the archetype.
@@ -1191,6 +1223,8 @@ impl<'w> EntityWorldMut<'w> {
     ) -> &mut Self {
         let location = self.location();
         let change_tick = self.world.change_tick();
+        // A pair is inserted as its relationship: the target is read from the value.
+        let component_id = self.world.components.relationship_of(component_id);
         let bundle_id = self.world.bundles.init_component_info(
             &mut self.world.storages,
             &self.world.components,
@@ -1199,12 +1233,27 @@ impl<'w> EntityWorldMut<'w> {
         // SAFETY:
         // init done above via init_component_info
         let storage_type = unsafe { self.world.bundles.get_storage_unchecked(bundle_id) };
+        // SAFETY: `component` points to a value of `component_id` per the caller.
+        let pairs = unsafe {
+            self.world.bundle_fragment_pairs_from_ptrs(
+                bundle_id,
+                location.archetype_id,
+                core::slice::from_ref(&component),
+                mode,
+            )
+        };
 
         // SAFETY:
         // - bundle initialized above
         // - archetype id taken from existing entity
         let bundle_inserter = unsafe {
-            BundleInserter::new_with_id(self.world, location.archetype_id, bundle_id, change_tick)
+            BundleInserter::new_with_id(
+                self.world,
+                location.archetype_id,
+                bundle_id,
+                change_tick,
+                &pairs,
+            )
         };
 
         // SAFETY:
@@ -1262,9 +1311,45 @@ impl<'w> EntityWorldMut<'w> {
     pub(crate) unsafe fn insert_by_ids_internal<'a, I: Iterator<Item = OwningPtr<'a>>>(
         &mut self,
         component_ids: &[ComponentId],
-        iter_components: I,
+        mut iter_components: I,
         relationship_hook_insert_mode: RelationshipHookMode,
     ) -> &mut Self {
+        if component_ids.iter().any(|id| id.is_pair()) {
+            // Pairs are inserted one at a time as their relationship, since an entity can have
+            // several pairs of a non-exclusive relationship, which a bundle cannot hold.
+            let mut others = Vec::with_capacity(component_ids.len());
+            let mut other_components = Vec::with_capacity(component_ids.len());
+            let mut pairs = Vec::new();
+            for (&id, component) in component_ids.iter().zip(iter_components.by_ref()) {
+                if id.is_pair() {
+                    pairs.push((id, component));
+                } else {
+                    others.push(id);
+                    other_components.push(component);
+                }
+            }
+            // SAFETY: the caller ensures the pointers match the ids.
+            unsafe {
+                self.insert_by_ids_internal(
+                    &others,
+                    other_components.into_iter(),
+                    relationship_hook_insert_mode,
+                );
+            }
+            for (id, component) in pairs {
+                // SAFETY: the caller ensures the pointer matches the id.
+                unsafe {
+                    self.insert_by_id_with_caller(
+                        id,
+                        component,
+                        InsertMode::Replace,
+                        MaybeLocation::caller(),
+                        relationship_hook_insert_mode,
+                    );
+                }
+            }
+            return self;
+        }
         let location = self.location();
         let change_tick = self.world.change_tick();
         let bundle_id = self.world.bundles.init_dynamic_info(
@@ -1277,23 +1362,48 @@ impl<'w> EntityWorldMut<'w> {
         // init done above via init_dynamic_info
         let mut storage_types =
             core::mem::take(unsafe { self.world.bundles.get_storages_unchecked(bundle_id) });
+        // SAFETY: bundle initialized above
+        let is_fragmenting =
+            unsafe { self.world.bundles.get_unchecked(bundle_id) }.is_fragmenting();
+        let mut collected_components = SmallVec::<[OwningPtr<'a>; 4]>::new();
+        let pairs = if is_fragmenting {
+            collected_components.extend(iter_components.by_ref());
+            // SAFETY: the pointers point to values of `component_ids` per the caller.
+            unsafe {
+                self.world.bundle_fragment_pairs_from_ptrs(
+                    bundle_id,
+                    location.archetype_id,
+                    &collected_components,
+                    InsertMode::Replace,
+                )
+            }
+        } else {
+            SmallVec::new()
+        };
         // SAFETY:
         // - bundle initialized above
         // - archetype id taken from existing entity
         let bundle_inserter = unsafe {
-            BundleInserter::new_with_id(self.world, location.archetype_id, bundle_id, change_tick)
+            BundleInserter::new_with_id(
+                self.world,
+                location.archetype_id,
+                bundle_id,
+                change_tick,
+                &pairs,
+            )
         };
 
         // SAFETY:
         // - owning pointers are of the component's types per precondition
         // - storage types retrieved above
         // - entity & location both belong to self
+        // - if the components were collected above, `iter_components` is exhausted.
         self.location = Some(unsafe {
             insert_dynamic_bundle(
                 bundle_inserter,
                 self.entity,
                 location,
-                iter_components,
+                collected_components.into_iter().chain(iter_components),
                 (*storage_types).iter().cloned(),
                 InsertMode::Replace,
                 MaybeLocation::caller(),
@@ -1483,9 +1593,14 @@ impl<'w> EntityWorldMut<'w> {
         let old_archetype = &mut archetypes[old_location.archetype_id];
 
         // PERF: this could be stored in an Archetype Edge
+        // Pairs are retained when their relationship is.
         let to_remove = &old_archetype
             .iter_components()
-            .filter(|c| !retained_bundle_info.contributed_components().contains(c))
+            .filter(|&c| {
+                !retained_bundle_info
+                    .contributed_components()
+                    .contains(&self.world.components.relationship_of(c))
+            })
             .collect::<Vec<_>>();
         let remove_bundle = self.world.bundles.init_dynamic_info(
             &mut self.world.storages,
@@ -1543,6 +1658,13 @@ impl<'w> EntityWorldMut<'w> {
         component_id: ComponentId,
         caller: MaybeLocation,
     ) -> &mut Self {
+        if component_id.is_pair() {
+            return self.remove_pairs_with_caller(
+                &[component_id],
+                caller,
+                RelationshipHookMode::Run,
+            );
+        }
         let location = self.location();
         let change_tick = self.world.change_tick();
         let components = &mut self.world.components;
@@ -1615,6 +1737,37 @@ impl<'w> EntityWorldMut<'w> {
             &[ComponentId],
         ) -> (bool, T),
     ) -> &mut Self {
+        // A pair id in a bundle stands for every pair of its relationship. Pairs listed without
+        // all the other pairs of their relationship are removed on their own first.
+        if component_ids.iter().any(|id| id.is_pair()) {
+            let archetype = &self.world.archetypes[self.location().archetype_id];
+            let components = &self.world.components;
+            let partial: SmallVec<[ComponentId; 4]> = component_ids
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    id.is_pair()
+                        && !archetype
+                            .pairs_of(components.relationship_of(id))
+                            .iter()
+                            .all(|pair| component_ids.contains(pair))
+                })
+                .collect();
+            if !partial.is_empty() {
+                self.remove_pairs_with_caller(&partial, caller, relationship_hook_mode);
+                let rest: Vec<ComponentId> = component_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| !partial.contains(id))
+                    .collect();
+                return self.remove_by_ids_with_caller(
+                    &rest,
+                    caller,
+                    relationship_hook_mode,
+                    pre_remove,
+                );
+            }
+        }
         let location = self.location();
         let change_tick = self.world.change_tick();
         let components = &mut self.world.components;
@@ -1647,6 +1800,149 @@ impl<'w> EntityWorldMut<'w> {
         self.world.flush();
         self.update_location();
         self
+    }
+
+    /// Removes the pair of the fragmenting relationship `R` and `target` from the entity, if it
+    /// has it.
+    ///
+    /// The entity keeps its other pairs of `R`. [`EntityWorldMut::remove::<R>`](Self::remove)
+    /// removes all of them.
+    ///
+    /// # Panics
+    ///
+    /// If the entity has been despawned while this `EntityWorldMut` is still alive.
+    #[track_caller]
+    pub fn remove_pair<R: Relationship>(&mut self, target: Entity) -> &mut Self {
+        self.remove_pair_with_caller::<R>(target, MaybeLocation::caller())
+    }
+
+    pub(crate) fn remove_pair_with_caller<R: Relationship>(
+        &mut self,
+        target: Entity,
+        caller: MaybeLocation,
+    ) -> &mut Self {
+        let Some(relationship) = self.world.components.get_id(TypeId::of::<R>()) else {
+            return self;
+        };
+        let Some(pair) = self.world.components.get_pair_id(relationship, target) else {
+            return self;
+        };
+        self.remove_pairs_with_caller(&[pair], caller, RelationshipHookMode::Run)
+    }
+
+    /// Removes the pair of the fragmenting relationship `relationship` and `target` from the
+    /// entity, if it has it.
+    ///
+    /// See [`EntityWorldMut::remove_pair`].
+    ///
+    /// # Panics
+    ///
+    /// If the entity has been despawned while this `EntityWorldMut` is still alive.
+    #[track_caller]
+    pub fn remove_pair_by_id(&mut self, relationship: ComponentId, target: Entity) -> &mut Self {
+        let Some(pair) = self.world.components.get_pair_id(relationship, target) else {
+            return self;
+        };
+        self.remove_pairs_with_caller(&[pair], MaybeLocation::caller(), RelationshipHookMode::Run)
+    }
+
+    /// Removes the pair of the fragmenting relationship `R` and `target` from the entity and
+    /// returns its value, if the entity has it.
+    ///
+    /// # Panics
+    ///
+    /// If the entity has been despawned while this `EntityWorldMut` is still alive.
+    #[track_caller]
+    pub fn take_pair<R: Relationship>(&mut self, target: Entity) -> Option<R> {
+        self.take_pair_with_relationship_hook_mode(target, RelationshipHookMode::Run)
+    }
+
+    #[track_caller]
+    pub(crate) fn take_pair_with_relationship_hook_mode<R: Relationship>(
+        &mut self,
+        target: Entity,
+        relationship_hook_mode: RelationshipHookMode,
+    ) -> Option<R> {
+        let relationship = self.world.components.get_id(TypeId::of::<R>())?;
+        let pair = self.world.components.get_pair_id(relationship, target)?;
+        let table_row = self.location().table_row;
+        self.remove_pairs_with_pre_remove(
+            &[pair],
+            MaybeLocation::caller(),
+            relationship_hook_mode,
+            move |_, table, _, _| {
+                // Fragmenting relationships are always stored in tables.
+                let table = table.expect("pairs are stored in tables");
+                // SAFETY: `table_row` is the entity's row in its current table, which holds the
+                // pair since the entity has it.
+                let ptr = unsafe { table.get_component(pair, table_row) }
+                    .expect("the entity has the pair");
+                // SAFETY: `ptr` points to a value of `R`, which is not dropped since `false` is
+                // returned.
+                (false, unsafe { ptr.as_ptr().cast::<R>().read() })
+            },
+        )
+    }
+
+    /// Removes the given pair ids from the entity. Pairs the entity does not have are ignored.
+    pub(crate) fn remove_pairs_with_caller(
+        &mut self,
+        pairs: &[ComponentId],
+        caller: MaybeLocation,
+        relationship_hook_mode: RelationshipHookMode,
+    ) -> &mut Self {
+        self.remove_pairs_with_pre_remove(
+            pairs,
+            caller,
+            relationship_hook_mode,
+            BundleRemover::empty_pre_remove,
+        );
+        self
+    }
+
+    /// Removes the given pair ids from the entity, calling `pre_remove` before the move. Pairs the
+    /// entity does not have are ignored. Returns `None` if the entity has none of them.
+    fn remove_pairs_with_pre_remove<T: 'static>(
+        &mut self,
+        pairs: &[ComponentId],
+        caller: MaybeLocation,
+        relationship_hook_mode: RelationshipHookMode,
+        pre_remove: impl FnOnce(
+            &mut SparseSets,
+            Option<&mut Table>,
+            &Components,
+            &[ComponentId],
+        ) -> (bool, T),
+    ) -> Option<T> {
+        let location = self.location();
+        let archetype = &self.world.archetypes[location.archetype_id];
+        let mut present: SmallVec<[ComponentId; 4]> = pairs
+            .iter()
+            .copied()
+            .filter(|&pair| pair.is_pair() && archetype.contains(pair))
+            .collect();
+        present.sort_unstable();
+        present.dedup();
+        if present.is_empty() {
+            return None;
+        }
+        let change_tick = self.world.change_tick();
+        // SAFETY: The archetype id is valid since this entity is in it, and `present` holds only
+        // pairs of that archetype.
+        let mut remover = unsafe {
+            BundleRemover::new_for_pairs(self.world, location.archetype_id, &present, change_tick)
+        };
+        remover.relationship_hook_mode = relationship_hook_mode;
+        // SAFETY:
+        // - The remover archetype came from the passed location and the removal can not fail.
+        // - `location` was obtained from a valid `Self`.
+        let (new_location, result) =
+            unsafe { remover.remove(self.entity, location, caller, pre_remove) };
+
+        self.location = Some(new_location);
+        self.world.flush();
+        self.update_location();
+        Some(result)
     }
 
     /// Removes all components associated with the entity.
@@ -1780,11 +2076,13 @@ impl<'w> EntityWorldMut<'w> {
 
         // do the despawn
         let change_tick = self.world.change_tick();
-        for component_id in archetype.components() {
-            self.world
-                .removed_components
-                .write(*component_id, self.entity);
+        for &component_id in archetype.components() {
+            self.world.removed_components.write(
+                self.world.components.relationship_of(component_id),
+                self.entity,
+            );
         }
+        self.world.components.target_despawned(self.entity);
         // SAFETY: Since we had a location, and it was valid, this is safe.
         unsafe {
             let was_at = self
