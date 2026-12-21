@@ -29,17 +29,16 @@
 use alloc::{format, string::String, vec::Vec};
 use bevy_platform::collections::{HashMap, HashSet};
 use core::alloc::Layout;
+use fixedbitset::FixedBitSet;
 #[cfg(feature = "bevy_reflect")]
 use {crate::reflect::ReflectComponent, bevy_reflect::Reflect};
 
 use crate::{
-    archetype::{Archetype, ArchetypeEntity, ComponentRecord},
     component::{
-        entity::{remove_from_every_entity, retire_and_despawn, retire_pairs},
         Component, ComponentCloneBehavior, ComponentDescriptor, ComponentId, ComponentInfo,
         Components, ComponentsRegistrator, StorageType, ANY, WILDCARD, WILDCARD_PAIR,
     },
-    entity::{Entity, EntityHashMap},
+    entity::{Entities, Entity, EntityHashMap, EntityHashSet},
     lifecycle::HookContext,
     world::{DeferredWorld, World},
 };
@@ -174,6 +173,10 @@ pub(crate) struct PairIndex {
     pairs: HashMap<(ComponentId, Entity), ComponentId>,
     relationships: HashMap<ComponentId, PairRecord>,
     targets: EntityHashMap<PairRecord>,
+    /// The indices of the entities in `targets`, so that despawning an entity that is not a
+    /// target does not hash it. A bit may stay set for an index whose target was despawned and
+    /// whose `(*, T)` is not retired yet: `targets` rejects it.
+    target_bits: FixedBitSet,
     /// Relationships whose entity has [`Exclusive`].
     exclusive: HashSet<ComponentId>,
     /// The [`OnDespawnTarget`] of relationships that do not use the default.
@@ -586,15 +589,22 @@ impl Components {
 
     /// Returns `true` if a registered pair targets `entity`.
     ///
-    /// This is cheap when no pair is registered, which keeps it out of the way of despawns.
+    /// This is a bit test for an entity that is not a target, which keeps it out of the way of
+    /// despawns.
     #[inline]
     pub(crate) fn is_pair_target(&self, entity: Entity) -> bool {
-        !self.pairs.targets.is_empty() && self.pairs.targets.contains_key(&entity)
+        self.pairs
+            .target_bits
+            .contains(entity.index().index() as usize)
+            && self.pairs.targets.contains_key(&entity)
     }
 
     /// Removes the pair or wildcard `id` from the pair index, so that it is not found by its
     /// parts anymore.
-    pub(crate) fn forget_pair(&mut self, id: ComponentId) {
+    ///
+    /// `entities` tells which entity is at the index of a forgotten target now: if it is a target
+    /// too, the index stays marked.
+    pub(crate) fn forget_pair(&mut self, id: ComponentId, entities: &Entities) {
         let Some(info) = self.components.get(id) else {
             return;
         };
@@ -623,6 +633,14 @@ impl Components {
                 }
                 if let Some(target) = target {
                     index.targets.remove(&target);
+                    // The index may have been reused by a target registered before this one
+                    // was retired.
+                    let current = entities.resolve_from_index(target.index());
+                    if !index.targets.contains_key(&current) {
+                        index
+                            .target_bits
+                            .set(target.index().index() as usize, false);
+                    }
                 }
             }
         }
@@ -763,13 +781,17 @@ impl ComponentsRegistrator<'_> {
                 target: Some(target),
             },
         );
-        self.components.pairs.targets.insert(
+        let index = &mut self.components.pairs;
+        index.targets.insert(
             target,
             PairRecord {
                 wildcard: id,
                 pairs: Vec::new(),
             },
         );
+        index
+            .target_bits
+            .grow_and_insert(target.index().index() as usize);
         id
     }
 
@@ -936,15 +958,40 @@ fn update_on_despawn_target(world: &mut World, entity: Entity) {
 }
 
 /// Panics if `target` cannot be despawned, because an entity has a pair targeting it whose
-/// relationship has [`OnDespawnTarget::Panic`].
+/// relationship has [`OnDespawnTarget::Panic`], or because despawning `target` despawns an
+/// entity, through [`OnDespawnTarget::Despawn`], that cannot be despawned.
 pub(crate) fn assert_target_can_despawn(world: &World, target: Entity) {
     let components = world.components();
     if components.pairs.on_despawn_target.is_empty() {
         return;
     }
-    let Some(wildcard) = components.target_wildcard(target) else {
+    let mut targets = alloc::vec![target];
+    let mut visited = EntityHashSet::default();
+    visited.insert(target);
+    while let Some(target) = targets.pop() {
+        let Some(wildcard) = components.target_wildcard(target) else {
+            continue;
+        };
+        assert_holders_can_lose(world, wildcard, |despawned| {
+            if components.is_pair_target(despawned) && visited.insert(despawned) {
+                targets.push(despawned);
+            }
+        });
+    }
+}
+
+/// Panics if an entity has a pair that matches `(*, T)` whose relationship has
+/// [`OnDespawnTarget::Panic`]. Calls `despawned` with each entity that has a pair that matches
+/// it whose relationship has [`OnDespawnTarget::Despawn`].
+pub(crate) fn assert_holders_can_lose(
+    world: &World,
+    wildcard: ComponentId,
+    mut despawned: impl FnMut(Entity),
+) {
+    let components = world.components();
+    if components.pairs.on_despawn_target.is_empty() {
         return;
-    };
+    }
     let archetypes = world.archetypes();
     let Some(record) = archetypes.component_index().get(wildcard) else {
         return;
@@ -954,61 +1001,33 @@ pub(crate) fn assert_target_can_despawn(world: &World, target: Entity) {
         if archetype.is_empty() {
             continue;
         }
-        let panicking = archetype
-            .wildcard_pair_records(wildcard)
+        let pairs = archetype.wildcard_pair_records(wildcard);
+        let panicking = pairs
             .iter()
             .find(|pair| components.on_despawn_target(pair.relationship) == OnDespawnTarget::Panic);
         if let Some(pair) = panicking {
             panic!(
-                "cannot despawn {target}: entities have the pair {}, whose relationship has `OnDespawnTarget::Panic`",
+                "cannot despawn {}: entities have the pair {}, whose relationship has `OnDespawnTarget::Panic`",
+                pair.target,
                 components.get_name(pair.id).expect("registered")
             );
         }
-    }
-}
-
-/// Handles the pairs that target `target`, which was despawned: despawns the entities that have
-/// a pair whose relationship has [`OnDespawnTarget::Despawn`], then unregisters every pair that
-/// targets `target`, and `(*, T)`.
-pub(crate) fn despawn_target_pairs(world: &mut World, target: Entity) {
-    let Some(wildcard) = world.components.target_wildcard(target) else {
-        return;
-    };
-    let components = world.components();
-    let archetypes = world.archetypes();
-    let sources: Vec<Entity> = archetypes
-        .component_index()
-        .get(wildcard)
-        .into_iter()
-        .flat_map(ComponentRecord::archetypes)
-        .map(|&archetype| &archetypes[archetype])
-        .filter(|archetype| {
+        if pairs
+            .iter()
+            .any(|pair| components.on_despawn_target(pair.relationship) == OnDespawnTarget::Despawn)
+        {
             archetype
-                .wildcard_pair_records(wildcard)
+                .entities()
                 .iter()
-                .any(|pair| {
-                    components.on_despawn_target(pair.relationship) == OnDespawnTarget::Despawn
-                })
-        })
-        .flat_map(Archetype::entities)
-        .map(ArchetypeEntity::id)
-        .collect();
-    for source in sources {
-        if let Ok(source) = world.get_entity_mut(source) {
-            source.despawn();
+                .for_each(|entity| despawned(entity.id()));
         }
     }
-    remove_from_every_entity(world, wildcard);
-    let pairs = world.components().pairs_of_target(target).to_vec();
-    retire_pairs(world, &pairs);
-    retire_and_despawn(world, wildcard);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        archetype::ArchetypeFlags,
         component::{ComponentDefinition, ComponentLayout, IsComponent},
         prelude::*,
         ptr::OwningPtr,
@@ -1152,9 +1171,7 @@ mod tests {
             world.components().pairs_of_relationship(likes),
             &[other_pair]
         );
-        assert!(world.archetypes()[dead_archetype]
-            .flags()
-            .contains(ArchetypeFlags::DEAD));
+        assert!(world.archetypes()[dead_archetype].is_vacant());
         // `(R, *)` stays while `R` has pairs.
         assert!(world.components().relationship_wildcard(likes).is_some());
     }
@@ -1378,14 +1395,8 @@ mod tests {
         assert_eq!(archetype.wildcard_pairs(any_t2), &[p2]);
         assert_eq!(archetype.wildcard_pairs(likes), &[]);
         let index = world.archetypes().component_index();
-        assert_eq!(
-            index
-                .get_record(any_target, archetype.id())
-                .unwrap()
-                .count(),
-            2
-        );
-        assert_eq!(index.get_record(any_t1, archetype.id()).unwrap().count(), 1);
+        assert_eq!(index.get_record(any_target, archetype).unwrap().count(), 2);
+        assert_eq!(index.get_record(any_t1, archetype).unwrap().count(), 1);
     }
 
     /// Defines a relationship that is not a Rust type, so that it can be unregistered.
@@ -1434,13 +1445,14 @@ mod tests {
 
         world.despawn(relationship.entity());
 
-        let index = world.archetypes().component_index();
+        let archetypes = world.archetypes();
+        let index = archetypes.component_index();
         for id in [relationship, held, unheld, any_target, any_t1] {
             assert!(index.get(id).is_none());
         }
         for id in [a, WILDCARD] {
-            assert!(index.get_record(id, dead).is_none());
-            assert!(index.get_record(id, live).is_some());
+            assert!(index.get_record(id, &archetypes[dead]).is_none());
+            assert!(index.get_record(id, &archetypes[live]).is_some());
         }
         assert_eq!(world.entity(source).archetype().id(), live);
     }
@@ -1556,16 +1568,11 @@ mod tests {
         );
         assert!(archetype(plain).pairs().is_empty());
         let index = world.archetypes().component_index();
-        let paired_id = archetype(paired).id();
-        assert_eq!(index.get_record(WILDCARD, paired_id).unwrap().count(), 2);
-        assert_eq!(
-            index.get_record(WILDCARD_PAIR, paired_id).unwrap().count(),
-            1
-        );
-        assert!(index
-            .get_record(WILDCARD_PAIR, archetype(plain).id())
-            .is_none());
-        assert!(index.get_record(WILDCARD, archetype(empty).id()).is_none());
+        let paired = archetype(paired);
+        assert_eq!(index.get_record(WILDCARD, paired).unwrap().count(), 2);
+        assert_eq!(index.get_record(WILDCARD_PAIR, paired).unwrap().count(), 1);
+        assert!(index.get_record(WILDCARD_PAIR, archetype(plain)).is_none());
+        assert!(index.get_record(WILDCARD, archetype(empty)).is_none());
     }
 
     #[test]
@@ -2112,6 +2119,44 @@ mod tests {
     }
 
     #[test]
+    fn only_targets_are_marked() {
+        let mut world = World::new();
+        let likes = world.register_component::<Likes>();
+        let [t, plain] = [world.spawn_empty().id(), world.spawn_empty().id()];
+        assert!(!world.components().is_pair_target(t));
+        world.register_pair(likes, t);
+        assert!(world.components().is_pair_target(t));
+        assert!(!world.components().is_pair_target(plain));
+
+        world.despawn(t);
+        assert!(!world.components().is_pair_target(t));
+        assert!(!world
+            .components()
+            .pairs
+            .target_bits
+            .contains(t.index().index() as usize));
+    }
+
+    #[test]
+    fn a_reused_index_stays_marked_for_its_new_target() {
+        let mut world = World::new();
+        let likes = world.register_component::<Likes>();
+        let t = world.spawn_empty().id();
+        world.register_pair(likes, t);
+        // The entity that takes `t`'s index once `t` is despawned, registered as a target before
+        // the pairs of `t` are retired.
+        let next = Entity::from_index_and_generation(t.index(), t.generation().after_versions(1));
+        world.components_registrator().register_pair(likes, next);
+        world.flush_components();
+
+        world.despawn(t);
+
+        assert_eq!(world.entities().resolve_from_index(t.index()), next);
+        assert!(world.components().target_wildcard(t).is_none());
+        assert!(world.components().is_pair_target(next));
+    }
+
+    #[test]
     fn removing_a_targets_pairs_moves_each_entity_once() {
         #[derive(Component)]
         struct Other;
@@ -2125,12 +2170,12 @@ mod tests {
             .insert_pair(t, Other)
             .id();
         world.spawn(A);
-        let archetypes = world.archetypes().len();
+        let slots = world.archetypes().archetypes.len();
         world.despawn(t);
         assert!(world.entity(e).contains::<A>());
         assert_eq!(world.entity(e).archetype().component_count(), 1);
         // Removing the pairs one by one would have created intermediate archetypes.
-        assert_eq!(world.archetypes().len(), archetypes);
+        assert_eq!(world.archetypes().archetypes.len(), slots);
     }
 
     #[test]

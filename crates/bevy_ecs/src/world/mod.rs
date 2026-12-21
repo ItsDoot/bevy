@@ -37,7 +37,7 @@ use crate::{
         CheckChangeTicks, ComponentTicks, ComponentTicksMut, MaybeLocation, MutUntyped, Tick,
     },
     component::{
-        retire_component, Any, Component, ComponentDescriptor, ComponentId, ComponentInfo,
+        retire_now, Any, Cleanup, Component, ComponentDescriptor, ComponentId, ComponentInfo,
         ComponentLayout, Components, ComponentsQueuedRegistrator, ComponentsRegistrator,
         IsComponent, Mutable, OnDespawnComponent, PairOf, RequiredComponents,
         RequiredComponentsError, Wildcard, ANY, COMPONENT_LAYOUT, FIRST_USER_COMPONENT,
@@ -107,6 +107,8 @@ pub struct World {
     pub(crate) bundles: Bundles,
     pub(crate) observers: Observers,
     pub(crate) removed_components: RemovedComponentMessages,
+    /// The pass that cleans up after unregistered components and despawned pair targets.
+    pub(crate) cleanup: Cleanup,
     pub(crate) change_tick: AtomicU32,
     pub(crate) last_change_tick: Tick,
     pub(crate) last_check_tick: Tick,
@@ -138,6 +140,7 @@ impl Default for World {
             bundles: Default::default(),
             observers: Observers::default(),
             removed_components: Default::default(),
+            cleanup: Default::default(),
             // Default value is `1`, and `last_change_tick`s default to `0`, such that changes
             // are detected on first system runs and for direct world queries.
             change_tick: AtomicU32::new(1),
@@ -3588,13 +3591,12 @@ impl World {
             })
             .map(|(id, _)| id)
             .collect();
-        for id in lost {
-            retire_component(self, id);
-        }
 
         self.storages.tables.clear();
         self.storages.sparse_sets.clear_entities();
         self.archetypes.clear_entities();
+        // Only empty archetypes can be freed.
+        retire_now(self, &lost);
         self.entities.clear();
         self.entity_allocator.restart(next_fresh);
 

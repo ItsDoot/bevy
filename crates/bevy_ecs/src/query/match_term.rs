@@ -176,6 +176,41 @@ impl MatchCache {
         true
     }
 
+    /// Drops the rows of the archetypes for which `keep` returns `false`. The rows that are kept
+    /// are compacted once more than half of the stored rows were dropped.
+    pub(crate) fn retain_archetypes(&mut self, keep: impl Fn(ArchetypeId) -> bool) {
+        if self.terms.is_empty() {
+            return;
+        }
+        let mut kept_rows = 0;
+        for (index, range) in self.ranges.iter_mut().enumerate() {
+            if range.start == range.end {
+                continue;
+            }
+            if keep(ArchetypeId::new(index)) {
+                kept_rows += range.len();
+            } else {
+                *range = 0..0;
+            }
+        }
+        let stride = self.terms.len();
+        if kept_rows * stride * 2 >= self.ids.len() {
+            return;
+        }
+        let mut ids = Vec::with_capacity(kept_rows * stride);
+        for range in &mut self.ranges {
+            if range.start == range.end {
+                continue;
+            }
+            let start = (ids.len() / stride) as u32;
+            ids.extend_from_slice(
+                &self.ids[range.start as usize * stride..range.end as usize * stride],
+            );
+            *range = start..start + range.len() as u32;
+        }
+        self.ids = ids;
+    }
+
     #[inline]
     fn stride(&self) -> u32 {
         self.terms.len() as u32

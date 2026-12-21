@@ -1,5 +1,5 @@
 use crate::{
-    archetype::{Archetype, ArchetypeFlags, ArchetypeGeneration, ArchetypeId},
+    archetype::{Archetype, ArchetypeGeneration, ArchetypeId, Archetypes},
     change_detection::Tick,
     component::{ComponentId, DeleteLock},
     entity::{Entity, EntityEquivalent, EntitySet, UniqueEntityArray},
@@ -72,6 +72,15 @@ pub(super) union StorageId {
 /// [`State`]: crate::query::world_query::WorldQuery::State
 /// [`Fetch`]: crate::query::world_query::WorldQuery::Fetch
 /// [`Table`]: crate::storage::Table
+///
+/// # Manual methods
+///
+/// Methods that take `&self` and a world, such as [`Self::query_manual`],
+/// [`Self::get_manual`] and [`Self::iter_manual`], do not update the matched archetypes. If
+/// archetypes were created since the last update, the results miss their entities. If archetypes
+/// were freed since the last update, these methods panic: archetype and table ids are reused,
+/// so the state may name slots that now hold other archetypes. Call
+/// [`Self::update_archetypes`] after structural changes to the world and before these methods.
 ///
 /// # Safety
 ///
@@ -543,6 +552,11 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// access to `self`.
     ///
     /// This will create read-only queries, see [`Self::query_mut`] for mutable queries.
+    ///
+    /// # Panics
+    ///
+    /// If archetypes were freed since the last call to [`Self::update_archetypes`]. See
+    /// [manual methods](Self#manual-methods).
     pub fn query_manual<'w, 's>(&'s self, world: &'w World) -> Query<'w, 's, D::ReadOnly, F> {
         self.validate_world(world.id());
         // SAFETY:
@@ -599,6 +613,11 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// have unique access to the components they query.
     /// This does not validate that `world.id()` matches `self.world_id`. Calling this on a `world`
     /// with a mismatched [`WorldId`] is unsound.
+    ///
+    /// # Panics
+    ///
+    /// If archetypes were freed since the last call to [`Self::update_archetypes`]. See
+    /// [manual methods](Self#manual-methods).
     pub unsafe fn query_unchecked_manual<'w, 's>(
         &'s self,
         world: UnsafeWorldCell<'w>,
@@ -646,12 +665,18 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// have unique access to the components they query.
     /// This does not validate that `world.id()` matches `self.world_id`. Calling this on a `world`
     /// with a mismatched [`WorldId`] is unsound.
+    ///
+    /// # Panics
+    ///
+    /// If archetypes were freed since the last call to [`Self::update_archetypes`]. See
+    /// [manual methods](Self#manual-methods).
     pub unsafe fn query_unchecked_manual_with_ticks<'w, 's>(
         &'s self,
         world: UnsafeWorldCell<'w>,
         last_run: Tick,
         this_run: Tick,
     ) -> Query<'w, 's, D, F> {
+        self.validate_not_stale(world.archetypes());
         // SAFETY:
         // - The caller ensured we have the correct access to the world.
         // - The caller ensured that the world matches.
@@ -713,6 +738,11 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// This is only required if a `manual` method (such as [`Self::get_manual`]) is being called, and it only needs to
     /// be called if the `world` has been structurally mutated (i.e. added/removed a component or resource). Users using
     /// non-`manual` methods such as [`QueryState::get`] do not need to call this as it will be automatically called for them.
+    /// `manual` methods panic if archetypes were freed since the last update, see
+    /// [manual methods](Self#manual-methods).
+    ///
+    /// The update drops the matched archetypes that were freed, in time linear in the number of
+    /// matched archetypes, then matches the archetypes created since the last update.
     ///
     /// If you have an [`UnsafeWorldCell`] instead of `&World`, consider using [`QueryState::update_archetypes_unsafe_world_cell`].
     ///
@@ -742,24 +772,26 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         self.validate_world(world.id());
         D::update_archetypes(&mut self.fetch_state, world);
         F::update_archetypes(&mut self.filter_state, world);
+        let archetypes = world.archetypes();
         // skip if we are already up to date
-        if self.archetype_generation == world.archetypes().generation() {
+        if self.archetype_generation == archetypes.generation() {
             return;
         }
+        if archetypes.last_removal() > self.archetype_generation {
+            self.prune_archetypes(archetypes);
+        }
         if self.component_access.required.is_clear() {
-            let archetypes = world.archetypes();
             let old_generation =
                 core::mem::replace(&mut self.archetype_generation, archetypes.generation());
 
-            for archetype in &archetypes[old_generation..] {
+            for &archetype_id in archetypes.created_since(old_generation) {
                 // SAFETY: The validate_world call ensures that the world is the same the QueryState
                 // was initialized from.
                 unsafe {
-                    self.new_archetype(archetype);
+                    self.new_archetype(&archetypes[archetype_id]);
                 }
             }
         } else {
-            let archetypes = world.archetypes();
             let old_generation =
                 core::mem::replace(&mut self.archetype_generation, archetypes.generation());
             // Only the new archetypes of the required id with the fewest of them can match. If a
@@ -782,6 +814,69 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
                     self.new_archetype(&archetypes[archetype_id]);
                 }
             }
+        }
+    }
+
+    /// Drops the matched archetypes that were freed since the last update, and those whose slot
+    /// was reused by an archetype created since then. The new archetypes are matched afterwards
+    /// like any other.
+    ///
+    /// This is linear in the number of matched archetypes, and runs at most once per update.
+    fn prune_archetypes(&mut self, archetypes: &Archetypes) {
+        let generation = self.archetype_generation;
+        let dropped: Vec<usize> = self
+            .matched_archetypes
+            .ones()
+            .filter(|&index| {
+                let archetype = &archetypes[ArchetypeId::new(index)];
+                archetype.is_vacant() || archetype.generation() >= generation
+            })
+            .collect();
+        if dropped.is_empty() {
+            return;
+        }
+        for index in dropped {
+            self.matched_archetypes.remove(index);
+        }
+        let matched_archetypes = &self.matched_archetypes;
+        self.matches
+            .retain_archetypes(|archetype| matched_archetypes.contains(archetype.index()));
+        // A live archetype never points at a freed table, so the tables of the archetypes that
+        // are kept are the tables that are still matched.
+        self.matched_tables.clear();
+        for index in self.matched_archetypes.ones() {
+            let table = archetypes[ArchetypeId::new(index)].table_id();
+            self.matched_tables.grow_and_insert(table.as_usize());
+        }
+        if self.is_dense {
+            let matched_tables = &self.matched_tables;
+            self.matched_storage_ids.retain(|id| {
+                // SAFETY: dense queries store table ids.
+                matched_tables.contains(unsafe { id.table_id }.as_usize())
+            });
+        } else {
+            let matched_archetypes = &self.matched_archetypes;
+            self.matched_storage_ids.retain(|id| {
+                // SAFETY: sparse queries store archetype ids.
+                matched_archetypes.contains(unsafe { id.archetype_id }.index())
+            });
+        }
+    }
+
+    /// Panics if archetypes were freed since the last update of this state, because its
+    /// matched archetypes may then name slots that hold other archetypes.
+    #[inline]
+    #[track_caller]
+    pub(crate) fn validate_not_stale(&self, archetypes: &Archetypes) {
+        #[inline(never)]
+        #[track_caller]
+        #[cold]
+        fn panic_stale() -> ! {
+            panic!("This QueryState was used without being updated after archetypes were freed. Call `QueryState::update_archetypes` first.");
+        }
+
+        if archetypes.last_removal() > self.archetype_generation {
+            panic_stale();
         }
     }
 
@@ -812,7 +907,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// # Safety
     /// `archetype` must be from the `World` this state was initialized from.
     pub unsafe fn new_archetype(&mut self, archetype: &Archetype) {
-        if archetype.flags().contains(ArchetypeFlags::DEAD) {
+        if archetype.is_vacant() {
             return;
         }
         if D::matches_component_set(&self.fetch_state, &|id| archetype.matches_id(id))
@@ -1056,6 +1151,8 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             DebugName::type_name::<(NewD, NewF)>(), DebugName::type_name::<(D, F)>(), DebugName::type_name::<(OtherD, OtherF)>()
         );
 
+        self.validate_not_stale(world.archetypes());
+        other.validate_not_stale(world.archetypes());
         if self.archetype_generation != other.archetype_generation {
             warn!("You have tried to join queries with different archetype_generations. This could lead to unpredictable results.");
         }
@@ -1845,6 +1942,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         // QueryState::par_many_fold_init_unchecked_manual, QueryState::par_many_unique_fold_init_unchecked_manual, QueryContiguousIter::next
         use arrayvec::ArrayVec;
 
+        self.validate_not_stale(world.archetypes());
         bevy_tasks::ComputeTaskPool::get().scope(|scope| {
             // SAFETY: We only access table data that has been registered in `self.component_access`.
             let tables = unsafe { &world.storages().tables };
@@ -2003,6 +2101,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         debug_assert!(self.is_dense);
         // The caller ensures a batch size of at least 1.
         debug_assert!(batch_size > 0);
+        self.validate_not_stale(world.archetypes());
 
         // The maximum number of tables we can accumulate before we must flush
         // them into a batch.
@@ -2498,10 +2597,13 @@ impl<R: ReadOnlyQueryData + 'static, F: QueryFilter> ErasedQueryState<R, F> {
 
 #[cfg(test)]
 mod tests {
+    use super::QueryState;
     use crate::{
-        component::{Component, WILDCARD},
+        archetype::ArchetypeId,
+        component::{Component, ComponentId, WILDCARD},
         entity_disabling::DefaultQueryFilters,
         prelude::*,
+        query::{Matched, QueryData, QueryFilter},
         system::{QueryLens, RunSystemOnce},
         world::{EntityRef, FilteredEntityMut, FilteredEntityRef},
     };
@@ -3076,5 +3178,302 @@ mod tests {
         world.spawn(C(0));
         assert_eq!(with_any_target.iter(&world).count(), 2);
         assert_eq!(with_any.iter(&world).count(), before + 2);
+    }
+
+    /// The matched archetypes of `query`, in id order, each with its rows of match ids.
+    fn matched<D: QueryData, F: QueryFilter>(
+        query: &QueryState<D, F>,
+    ) -> alloc::vec::Vec<(ArchetypeId, alloc::vec::Vec<alloc::vec::Vec<ComponentId>>)> {
+        query
+            .matched_archetypes()
+            .map(|archetype| {
+                let rows = query
+                    .matches
+                    .rows(archetype)
+                    .map(|row| query.matches.row(row).iter().map(|id| id.id).collect())
+                    .collect();
+                (archetype, rows)
+            })
+            .collect()
+    }
+
+    fn sorted<T: Ord>(mut items: alloc::vec::Vec<T>) -> alloc::vec::Vec<T> {
+        items.sort();
+        items
+    }
+
+    #[test]
+    fn a_reused_slot_is_matched_as_a_new_archetype() {
+        let mut world = World::new();
+        let mut with_a = world.query::<(Entity, &A)>();
+        let mut any = QueryBuilder::<(Entity, Matched)>::new(&mut world)
+            .match_id(WILDCARD)
+            .build();
+        let t = world.spawn_empty().id();
+        let e = world.spawn(A(0)).insert_pair(t, D).id();
+        let slot = world.entity(e).archetype().id();
+        let d_t = world.pair_id::<D>(t);
+        let a = world.register_component::<A>();
+        assert_eq!(with_a.iter(&world).count(), 1);
+        assert_eq!(
+            sorted(any.iter_matches(&world).map(|(_, m)| m[0].id).collect()),
+            sorted(alloc::vec![a, d_t])
+        );
+
+        world.despawn(t);
+        let b = world.spawn(B(0)).id();
+        assert_eq!(world.entity(b).archetype().id(), slot);
+
+        with_a.update_archetypes(&world);
+        assert!(!with_a.matched_archetypes.contains(slot.index()));
+        assert_eq!(
+            with_a
+                .iter(&world)
+                .map(|(e, _)| e)
+                .collect::<alloc::vec::Vec<_>>(),
+            alloc::vec![e]
+        );
+        any.update_archetypes(&world);
+        let b_id = world.register_component::<B>();
+        let rows = any.matches.rows(slot);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(any.matches.row(rows.start)[0].id, b_id);
+        assert_eq!(
+            sorted(
+                any.iter_matches(&world)
+                    .map(|(e, m)| (e, m[0].id))
+                    .collect()
+            ),
+            sorted(alloc::vec![(e, a), (b, b_id)])
+        );
+    }
+
+    #[test]
+    fn a_dense_query_drops_a_reused_table() {
+        let mut world = World::new();
+        let mut with_a = world.query::<(Entity, &A)>();
+        let mut with_b = world.query::<(Entity, &B)>();
+        assert!(with_a.is_dense && with_b.is_dense);
+        let t = world.spawn_empty().id();
+        let e = world.spawn(A(0)).insert_pair(t, D).id();
+        let table = world.entity(e).archetype().table_id();
+        assert_eq!(with_a.iter(&world).count(), 1);
+        assert!(with_a.matched_tables.contains(table.as_usize()));
+
+        world.despawn(t);
+        let b = world.spawn((B(0), C(0))).id();
+        assert_eq!(world.entity(b).archetype().table_id(), table);
+
+        assert_eq!(
+            with_a
+                .iter(&world)
+                .map(|(e, _)| e)
+                .collect::<alloc::vec::Vec<_>>(),
+            alloc::vec![e]
+        );
+        assert!(!with_a.matched_tables.contains(table.as_usize()));
+        assert_eq!(
+            with_b
+                .iter(&world)
+                .map(|(e, _)| e)
+                .collect::<alloc::vec::Vec<_>>(),
+            alloc::vec![b]
+        );
+        assert!(with_b.matched_tables.contains(table.as_usize()));
+    }
+
+    #[test]
+    fn old_and_new_queries_agree_after_archetype_churn() {
+        let mut world = World::new();
+        let d = world.register_component::<D>();
+        let mut everything = world.query::<Entity>();
+        let mut with_a = world.query::<(Entity, &A)>();
+        let mut with_b = world.query_filtered::<Entity, (With<B>, Without<C>)>();
+        let mut any_d = QueryBuilder::<(Entity, Matched)>::new(&mut world)
+            .match_pair(d, WILDCARD.entity())
+            .build();
+        let mut targets: alloc::vec::Vec<Entity> = alloc::vec::Vec::new();
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        for _ in 0..300 {
+            match next(4) {
+                0 | 1 => {
+                    let mut entity = world.spawn_empty();
+                    if next(2) == 0 {
+                        entity.insert(A(0));
+                    }
+                    if next(2) == 0 {
+                        entity.insert(B(0));
+                    }
+                    if next(3) == 0 {
+                        entity.insert(C(0));
+                    }
+                    let entity = entity.id();
+                    for _ in 0..next(3) {
+                        if targets.is_empty() {
+                            break;
+                        }
+                        let target = targets[next(targets.len() as u64) as usize];
+                        world.entity_mut(entity).insert_pair(target, D);
+                    }
+                }
+                2 => targets.push(world.spawn_empty().id()),
+                _ => {
+                    if !targets.is_empty() {
+                        let target = targets.swap_remove(next(targets.len() as u64) as usize);
+                        world.despawn(target);
+                    }
+                }
+            }
+            if next(5) == 0 {
+                everything.update_archetypes(&world);
+                with_a.update_archetypes(&world);
+                with_b.update_archetypes(&world);
+                any_d.update_archetypes(&world);
+            }
+        }
+        everything.update_archetypes(&world);
+        with_a.update_archetypes(&world);
+        with_b.update_archetypes(&world);
+        any_d.update_archetypes(&world);
+
+        assert_eq!(matched(&everything), matched(&world.query::<Entity>()));
+        assert_eq!(matched(&with_a), matched(&world.query::<(Entity, &A)>()));
+        let fresh_b = world.query_filtered::<Entity, (With<B>, Without<C>)>();
+        assert_eq!(matched(&with_b), matched(&fresh_b));
+        let mut fresh_d = QueryBuilder::<(Entity, Matched)>::new(&mut world)
+            .match_pair(d, WILDCARD.entity())
+            .build();
+        assert_eq!(matched(&any_d), matched(&fresh_d));
+        assert_eq!(
+            sorted(with_a.iter(&world).map(|(e, _)| e).collect()),
+            sorted(
+                world
+                    .query::<(Entity, &A)>()
+                    .iter(&world)
+                    .map(|(e, _)| e)
+                    .collect()
+            )
+        );
+        assert_eq!(
+            sorted(
+                any_d
+                    .iter_matches(&world)
+                    .map(|(e, m)| (e, m[0].id))
+                    .collect()
+            ),
+            sorted(
+                fresh_d
+                    .iter_matches(&world)
+                    .map(|(e, m)| (e, m[0].id))
+                    .collect()
+            )
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "without being updated after archetypes were freed")]
+    fn a_stale_state_panics_after_a_free() {
+        let mut world = World::new();
+        let t = world.spawn_empty().id();
+        world.spawn(A(0)).insert_pair(t, D);
+        let mut query = world.query::<&A>();
+        query.update_archetypes(&world);
+        world.despawn(t);
+        let _ = query.query_manual(&world);
+    }
+
+    #[test]
+    fn a_state_is_not_stale_after_creations_or_an_update() {
+        let mut world = World::new();
+        let t = world.spawn_empty().id();
+        world.spawn(A(0)).insert_pair(t, D);
+        let mut query = world.query::<&A>();
+        query.update_archetypes(&world);
+        world.spawn((A(1), B(0)));
+        // A state that missed new archetypes only misses their entities.
+        assert_eq!(query.iter_manual(&world).count(), 1);
+        world.despawn(t);
+        query.update_archetypes(&world);
+        assert_eq!(query.iter_manual(&world).count(), 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "without being updated after archetypes were freed")]
+    fn joining_a_stale_state_panics() {
+        let mut world = World::new();
+        let t = world.spawn_empty().id();
+        world.spawn((A(0), B(0))).insert_pair(t, D);
+        let mut a = world.query::<&A>();
+        let mut b = world.query::<&B>();
+        a.update_archetypes(&world);
+        b.update_archetypes(&world);
+        world.despawn(t);
+        a.update_archetypes(&world);
+        let _ = a.join::<_, Entity>(&world, &b);
+    }
+
+    #[test]
+    fn a_pruned_wildcard_query_drops_every_row_of_an_archetype() {
+        let mut world = World::new();
+        let d = world.register_component::<D>();
+        let mut query = QueryBuilder::<(Entity, Matched)>::new(&mut world)
+            .match_pair(d, WILDCARD.entity())
+            .build();
+        let [apples, pears] = [(); 2].map(|()| world.spawn_empty().id());
+        let e = world
+            .spawn_empty()
+            .insert_pair(apples, D)
+            .insert_pair(pears, D)
+            .id();
+        let old = world.entity(e).archetype().id();
+        assert_eq!(query.iter_matches(&world).count(), 2);
+        assert_eq!(query.matches.rows(old).len(), 2);
+
+        world.despawn(apples);
+        query.update_archetypes(&world);
+
+        assert_eq!(query.matches.rows(old).len(), 0);
+        let d_pears = world.pair_id::<D>(pears);
+        assert_eq!(
+            query
+                .iter_matches(&world)
+                .map(|(e, m)| (e, m[0].id))
+                .collect::<alloc::vec::Vec<_>>(),
+            alloc::vec![(e, d_pears)]
+        );
+    }
+
+    #[test]
+    fn archetype_churn_keeps_memory_bounded() {
+        let mut world = World::new();
+        let mut with_a = world.query::<&A>();
+        let mut everything = world.query::<Entity>();
+        let mut round = |world: &mut World| {
+            let parent = world.spawn_empty().id();
+            world.spawn(A(0)).insert_pair(parent, D);
+            world.despawn(parent);
+            with_a.update_archetypes(world);
+            everything.update_archetypes(world);
+            (
+                world.archetypes().len(),
+                world.archetypes().archetypes.len(),
+                world.storages().tables.len(),
+                with_a.matched_archetypes.len(),
+                with_a.matched_tables.len(),
+                everything.matched_archetypes.len(),
+                with_a.matched_storage_ids.len(),
+            )
+        };
+        let first = round(&mut world);
+        for _ in 0..10_000 {
+            assert_eq!(round(&mut world), first);
+        }
+        assert_eq!(world.query::<&A>().iter(&world).count(), 10_001);
     }
 }

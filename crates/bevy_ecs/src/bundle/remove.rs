@@ -398,9 +398,7 @@ impl BundleInfo {
                     } else if !intersection {
                         // A component in the bundle was not present in the entity's archetype, so this
                         // removal is invalid. Cache the result in the archetype graph.
-                        current_archetype
-                            .edges_mut()
-                            .cache_archetype_after_bundle_take(self.id(), None);
+                        archetypes.cache_take_edge(archetype_id, self.id(), None);
                         return (None, false);
                     }
                 }
@@ -436,6 +434,7 @@ impl BundleInfo {
             // - components exists as they are already part of the old archetype
             let (new_archetype_id, is_new_created) = unsafe {
                 archetypes.get_id_or_insert(
+                    &mut storages.tables,
                     components,
                     observers,
                     next_table_id,
@@ -445,16 +444,11 @@ impl BundleInfo {
             };
             (Some(new_archetype_id), is_new_created)
         };
-        let current_archetype = &mut archetypes[archetype_id];
         // Cache the result in an edge.
         if intersection {
-            current_archetype
-                .edges_mut()
-                .cache_archetype_after_bundle_remove(self.id(), result);
+            archetypes.cache_remove_edge(archetype_id, self.id(), result);
         } else {
-            current_archetype
-                .edges_mut()
-                .cache_archetype_after_bundle_take(self.id(), result);
+            archetypes.cache_take_edge(archetype_id, self.id(), result);
         }
         (result, is_new_created)
     }

@@ -691,9 +691,16 @@ impl Table {
 /// A collection of [`Table`] storages, indexed by [`TableId`]
 ///
 /// Can be accessed via [`Storages`](crate::storage::Storages)
+///
+/// A table is freed when the last archetype that stores its components in it is freed. Its slot
+/// then holds a vacant table, which has no columns, until the slot is given to a new table.
 pub struct Tables {
     tables: Vec<Table>,
     table_ids: HashMap<Box<[ComponentId]>, TableId>,
+    /// The slots of freed tables.
+    free: Vec<TableId>,
+    /// The number of archetypes that store their table components in each table.
+    archetype_counts: Vec<u32>,
 }
 
 impl Default for Tables {
@@ -702,6 +709,8 @@ impl Default for Tables {
         Tables {
             tables: vec![empty_table],
             table_ids: HashMap::default(),
+            free: Vec::new(),
+            archetype_counts: vec![0],
         }
     }
 }
@@ -713,10 +722,11 @@ pub(crate) struct TableMoveResult<'a> {
 }
 
 impl Tables {
-    /// Returns the number of [`Table`]s this collection contains
+    /// Returns the number of live [`Table`]s this collection contains. Freed tables are not
+    /// counted.
     #[inline]
     pub fn len(&self) -> usize {
-        self.tables.len()
+        self.tables.len() - self.free.len()
     }
 
     /// Returns true if this collection contains no [`Table`]s
@@ -763,6 +773,8 @@ impl Tables {
         }
 
         let tables = &mut self.tables;
+        let archetype_counts = &mut self.archetype_counts;
+        let free = &mut self.free;
         let (_key, value) = self
             .table_ids
             .raw_entry_mut()
@@ -776,16 +788,56 @@ impl Tables {
                         change_tick,
                     );
                 }
-                tables.push(table.build());
-                (component_ids.into(), TableId::from_usize(tables.len() - 1))
+                let id = match free.pop() {
+                    Some(id) => {
+                        tables[id.as_usize()] = table.build();
+                        id
+                    }
+                    None => {
+                        tables.push(table.build());
+                        archetype_counts.push(0);
+                        TableId::from_usize(tables.len() - 1)
+                    }
+                };
+                (component_ids.into(), id)
             });
 
         *value
     }
 
-    /// Iterates through all of the tables stored within in [`TableId`] order.
-    pub fn iter(&self) -> core::slice::Iter<'_, Table> {
-        self.tables.iter()
+    /// Iterates through all of the live tables stored within in [`TableId`] order.
+    pub fn iter(&self) -> impl Iterator<Item = &Table> {
+        self.tables
+            .iter()
+            .enumerate()
+            .filter(|&(index, table)| !Self::is_vacant(TableId::from_usize(index), table))
+            .map(|(_, table)| table)
+    }
+
+    /// A vacant table has no columns. Only [`TableId::empty`] is a live table without columns.
+    #[inline]
+    fn is_vacant(id: TableId, table: &Table) -> bool {
+        id != TableId::empty() && table.columns.len() == 0
+    }
+
+    /// Records that a new archetype stores its table components in the table `id`.
+    pub(crate) fn add_archetype(&mut self, id: TableId) {
+        self.archetype_counts[id.as_usize()] += 1;
+    }
+
+    /// Records that an archetype that stored its table components in the table `id` was freed,
+    /// and frees the table if no archetype uses it anymore. [`TableId::empty`] is never freed.
+    pub(crate) fn remove_archetype(&mut self, id: TableId) {
+        let count = &mut self.archetype_counts[id.as_usize()];
+        *count -= 1;
+        if *count > 0 || id == TableId::empty() {
+            return;
+        }
+        let vacant = TableBuilder::with_capacity(0, 0).build();
+        let table = core::mem::replace(&mut self.tables[id.as_usize()], vacant);
+        debug_assert!(table.is_empty(), "only an empty table can be freed");
+        self.table_ids.remove(table.columns.indices());
+        self.free.push(id);
     }
 
     /// Clears all data from all [`Table`]s stored within.

@@ -104,6 +104,11 @@ impl<I: SparseSetIndex, V> SparseArray<I, V> {
     pub fn clear(&mut self) {
         self.values.clear();
     }
+
+    /// Iterates over the values stored within, in index order.
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.values.iter().flatten()
+    }
 }
 
 /// A sparse data structure of [`Component`](crate::component::Component)s.

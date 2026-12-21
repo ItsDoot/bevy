@@ -613,13 +613,13 @@ impl BundleInfo {
         }
 
         if new_table_components.is_empty() && new_sparse_set_components.is_empty() {
-            let edges = current_archetype.edges_mut();
             // The archetype does not change when we insert this bundle.
             debug_assert!(
                 replaced.is_empty(),
                 "a replaced pair is replaced by an added one"
             );
-            edges.cache_archetype_after_bundle_insert(
+            archetypes.cache_insert_edge(
+                archetype_id,
                 self.id,
                 archetype_id,
                 bundle_status,
@@ -672,6 +672,7 @@ impl BundleInfo {
             // SAFETY: ids in self must be valid
             let (new_archetype_id, is_new_created) = unsafe {
                 archetypes.get_id_or_insert(
+                    &mut storages.tables,
                     components,
                     observers,
                     table_id,
@@ -681,17 +682,16 @@ impl BundleInfo {
             };
 
             // Add an edge from the old archetype to the new archetype.
-            archetypes[archetype_id]
-                .edges_mut()
-                .cache_archetype_after_bundle_insert(
-                    self.id,
-                    new_archetype_id,
-                    bundle_status,
-                    added_required_components,
-                    added,
-                    existing,
-                    replaced,
-                );
+            archetypes.cache_insert_edge(
+                archetype_id,
+                self.id,
+                new_archetype_id,
+                bundle_status,
+                added_required_components,
+                added,
+                existing,
+                replaced,
+            );
             (new_archetype_id, is_new_created)
         }
     }

@@ -1903,7 +1903,9 @@ impl<'w> EntityWorldMut<'w> {
             // If there is no location, we are already despawned
             return;
         };
-        if self.world.components.is_pair_target(self.entity) {
+        // Within a cleanup pass, the targets that the pass despawns were checked with the target
+        // that started it, and the pass checks those that hooks and observers despawn.
+        if !self.world.cleanup.is_running() && self.world.components.is_pair_target(self.entity) {
             assert_target_can_despawn(self.world, self.entity);
         }
         let archetype = &self.world.archetypes[location.archetype_id];
@@ -2013,12 +2015,10 @@ impl<'w> EntityWorldMut<'w> {
                 .set_entity_table_row(moved_location.archetype_row, table_row);
         }
 
-        // Pairs that target the entity are unregistered when the world flushes.
+        // Pairs that target the entity are unregistered by the cleanup pass, when the world
+        // flushes.
         if self.world.components.is_pair_target(self.entity) {
-            let target = self.entity;
-            self.world
-                .commands()
-                .queue(move |world: &mut World| despawn_target_pairs(world, target));
+            despawn_target_pairs(self.world, self.entity);
         }
 
         // finish
