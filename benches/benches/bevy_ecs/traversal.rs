@@ -6,7 +6,7 @@ use bevy_ecs::{
 use core::hint::black_box;
 use criterion::{criterion_group, Criterion};
 
-criterion_group!(benches, up_child_of, up_pair, up_pair_rebuild);
+criterion_group!(benches, up_child_of, up_pair, up_pair_rebuild, up_pair_skip);
 
 #[derive(Component, Clone, Copy)]
 struct Position(f32);
@@ -204,6 +204,43 @@ fn up_pair_rebuild(c: &mut Criterion) {
             });
         });
     }
+
+    group.finish();
+}
+
+/// Iterates `(&Position, Up<&Position, Pair<Under>>)` over 10,000 entities in 1,000 tables, half
+/// of them under an ancestor without `Position`, whose rows the query skips.
+fn up_pair_skip(c: &mut Criterion) {
+    let mut group = c.benchmark_group("up_pair_skip");
+    group.warm_up_time(core::time::Duration::from_millis(500));
+    group.measurement_time(core::time::Duration::from_secs(4));
+
+    let mut world = World::new();
+    let under = world.register_component::<Under>();
+    world
+        .entity_mut(under.entity())
+        .insert((PairIsTag, Traversable));
+    let with = world.spawn(Position(1.0)).id();
+    let without = world.spawn_empty().id();
+    for i in 0..1_000 {
+        let root = if i % 2 == 0 { with } else { without };
+        let parent = world.spawn_empty().insert_pair(root, Under).id();
+        for j in 0..10 {
+            world.spawn(Position(j as f32)).insert_pair(parent, Under);
+        }
+    }
+    let mut up = world.query::<(&Position, Up<&Position, Pair<Under>>)>();
+    assert_eq!(up.iter(&world).count(), 5_000);
+
+    group.bench_function("half_missing", |bencher| {
+        bencher.iter(|| {
+            let mut sum = 0.0;
+            for (position, parent) in up.iter(&world) {
+                sum += position.0 * parent.0;
+            }
+            black_box(sum);
+        });
+    });
 
     group.finish();
 }

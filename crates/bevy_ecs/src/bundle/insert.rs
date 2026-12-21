@@ -194,14 +194,21 @@ impl<'w> BundleInserter<'w> {
             }
         }
 
-        if !matches!(archetype_move_type, ArchetypeMoveType::SameArchetype) {
+        if let ArchetypeMoveType::NewArchetypeSameTable { new_archetype }
+        | ArchetypeMoveType::NewArchetypeNewTable { new_archetype, .. } = archetype_move_type
+        {
             // SAFETY: has read+write perms, the world ref is dropped after this block, and the
-            // hooks and observers above have finished. Only `components` and the counter in
-            // `archetypes` are used, not the archetypes themselves.
-            let world = unsafe { world.world_mut() };
-            world
-                .archetypes
-                .note_structural_change(&world.components, entity);
+            // hooks and observers above have finished. The archetypes are only read, through
+            // their pointers, and `world.archetypes.traversal` is a separate field.
+            unsafe {
+                let world = world.world_mut();
+                world.archetypes.traversal.note_move(
+                    &world.components,
+                    entity,
+                    archetype.as_ref(),
+                    new_archetype.as_ref(),
+                );
+            }
         }
 
         let replaced = archetype_after_insert.replaced();

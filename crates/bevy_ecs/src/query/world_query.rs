@@ -234,6 +234,25 @@ pub unsafe trait WorldQuery {
     fn matches_nothing(_fetch: &Self::Fetch<'_>) -> bool {
         false
     }
+
+    /// Returns `true` if no entity of the current table or archetype can match this query with
+    /// this `fetch`: every [`QueryData::fetch`] would return `None` and every
+    /// [`QueryFilter::filter_fetch`] would return `false` for its entities.
+    ///
+    /// Iterators call this after [`set_table`] or [`set_archetype`], and skip the storage's
+    /// entities if it returns `true`. A traversal term like [`Up`](crate::query::Up) that
+    /// resolves its source per table returns `true` for a table with no source. A tuple
+    /// returns `true` if any element does; `Option`, `AnyOf` and `Or` return `false`. Returning
+    /// `false` is always correct, and is the default.
+    ///
+    /// [`QueryData::fetch`]: crate::query::QueryData::fetch
+    /// [`QueryFilter::filter_fetch`]: crate::query::QueryFilter::filter_fetch
+    /// [`set_table`]: Self::set_table
+    /// [`set_archetype`]: Self::set_archetype
+    #[inline]
+    fn storage_matches_nothing(_fetch: &Self::Fetch<'_>) -> bool {
+        false
+    }
 }
 
 macro_rules! impl_tuple_world_query {
@@ -363,6 +382,12 @@ macro_rules! impl_tuple_world_query {
             fn matches_nothing(fetch: &Self::Fetch<'_>) -> bool {
                 let ($($name,)*) = fetch;
                 false $(|| $name::matches_nothing($name))*
+            }
+
+            #[inline]
+            fn storage_matches_nothing(fetch: &Self::Fetch<'_>) -> bool {
+                let ($($name,)*) = fetch;
+                false $(|| $name::storage_matches_nothing($name))*
             }
         }
     };

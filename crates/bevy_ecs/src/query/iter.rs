@@ -262,7 +262,7 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
         // SAFETY: set_table was called prior.
         let fetched_table =
             unsafe { F::filter_table(&self.query_state.filter_state, &mut self.cursor.filter) };
-        if !fetched_table {
+        if !fetched_table || F::storage_matches_nothing(&self.cursor.filter) {
             return accum;
         }
 
@@ -272,6 +272,9 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
             table_id,
             table,
         );
+        if D::storage_matches_nothing(&self.cursor.fetch) {
+            return accum;
+        }
 
         let entities = table.entities();
         for row in rows {
@@ -346,7 +349,7 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
         // SAFETY: set_archetype was called prior.
         let fetched_table =
             unsafe { F::filter_table(&self.query_state.filter_state, &mut self.cursor.filter) };
-        if !fetched_table {
+        if !fetched_table || F::storage_matches_nothing(&self.cursor.filter) {
             return accum;
         }
 
@@ -357,6 +360,9 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
             table_id,
             table,
         );
+        if D::storage_matches_nothing(&self.cursor.fetch) {
+            return accum;
+        }
 
         let entities = archetype.entities();
         for index in indices {
@@ -436,7 +442,7 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
         // SAFETY: set_archetype was called prior.
         let fetched_table =
             unsafe { F::filter_table(&self.query_state.filter_state, &mut self.cursor.filter) };
-        if !fetched_table {
+        if !fetched_table || F::storage_matches_nothing(&self.cursor.filter) {
             return accum;
         }
 
@@ -447,6 +453,9 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
             table_id,
             table,
         );
+        if D::storage_matches_nothing(&self.cursor.fetch) {
+            return accum;
+        }
 
         let entities = table.entities();
         for row in rows {
@@ -3292,13 +3301,16 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
             // SAFETY: set_table was called prior.
             let fetched_table =
                 unsafe { F::filter_table(&query_state.filter_state, &mut self.filter) };
-            if !fetched_table {
+            if !fetched_table || F::storage_matches_nothing(&self.filter) {
                 continue;
             }
 
             // SAFETY: `table` is from the world that `fetch` was created for,
             // `fetch_state` is the state that `fetch` was initialized with.
             unsafe { D::set_table(&mut self.fetch, &query_state.fetch_state, table_id, table) }
+            if D::storage_matches_nothing(&self.fetch) {
+                continue;
+            }
 
             self.table_entities = table.entities();
             self.current_len = table.entity_count();
@@ -3346,7 +3358,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
             // SAFETY: set_archetype was called prior.
             let fetched_table =
                 unsafe { F::filter_table(&query_state.filter_state, &mut self.filter) };
-            if !fetched_table {
+            if !fetched_table || F::storage_matches_nothing(&self.filter) {
                 continue;
             }
 
@@ -3360,6 +3372,9 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
                     table_id,
                     table,
                 );
+            }
+            if D::storage_matches_nothing(&self.fetch) {
+                continue;
             }
 
             self.archetype_entities = archetype.entities();
@@ -3578,10 +3593,15 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryMatchIter<'w, 's, D, F> {
                 // with these states.
                 unsafe {
                     F::set_table(&mut self.filter, &query_state.filter_state, table_id, table);
-                    if !F::filter_table(&query_state.filter_state, &mut self.filter) {
+                    if !F::filter_table(&query_state.filter_state, &mut self.filter)
+                        || F::storage_matches_nothing(&self.filter)
+                    {
                         continue;
                     }
                     D::set_table(&mut self.fetch, &query_state.fetch_state, table_id, table);
+                }
+                if D::storage_matches_nothing(&self.fetch) {
+                    continue;
                 }
                 self.table_entities = table.entities();
                 self.current_len = table.entity_count();
@@ -3609,7 +3629,9 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryMatchIter<'w, 's, D, F> {
                         table_id,
                         table,
                     );
-                    if !F::filter_table(&query_state.filter_state, &mut self.filter) {
+                    if !F::filter_table(&query_state.filter_state, &mut self.filter)
+                        || F::storage_matches_nothing(&self.filter)
+                    {
                         continue;
                     }
                     D::set_archetype(
@@ -3620,6 +3642,9 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryMatchIter<'w, 's, D, F> {
                         table_id,
                         table,
                     );
+                }
+                if D::storage_matches_nothing(&self.fetch) {
+                    continue;
                 }
                 self.archetype_entities = archetype.entities();
                 self.current_len = archetype.len();

@@ -2022,7 +2022,8 @@ impl<'w> EntityWorldMut<'w> {
         // flushes.
         self.world
             .archetypes
-            .note_structural_change(&self.world.components, self.entity);
+            .traversal
+            .note_despawn(&self.world.components, self.entity);
         if self.world.components.is_pair_target(self.entity) {
             despawn_target_pairs(self.world, self.entity);
         }

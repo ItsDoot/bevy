@@ -201,6 +201,11 @@ pub(crate) fn world_query_impl(
                 false #(|| <#field_types>::matches_nothing(&_fetch.#field_aliases))*
             }
 
+            #[inline]
+            fn storage_matches_nothing(_fetch: &<Self as #path::query::WorldQuery>::Fetch<'_>) -> bool {
+                false #(|| <#field_types>::storage_matches_nothing(&_fetch.#field_aliases))*
+            }
+
             /// SAFETY: we call `set_match` for each member, after `set_archetype` was called for each
             #[inline]
             unsafe fn set_match<'__w>(

@@ -40,7 +40,7 @@
 use crate::{
     bundle::BundleId,
     component::{
-        ComponentId, ComponentKind, ComponentMap, Components, DenseComponentMap,
+        ComponentId, ComponentInfo, ComponentKind, ComponentMap, Components, DenseComponentMap,
         ImmutableDenseComponentMap, RequiredComponentConstructor, StorageType, WILDCARD,
         WILDCARD_PAIR,
     },
@@ -1192,8 +1192,101 @@ pub struct Archetypes {
     by_components: HashMap<ArchetypeComponents, ArchetypeId>,
     /// find all the archetypes that contain a component
     pub(crate) by_component: ComponentIndex,
-    /// See [`Archetypes::traversal_generation`].
-    traversal_generation: u32,
+    /// See [`Archetypes::traversal_generations`].
+    pub(crate) traversal: TraversalGenerations,
+}
+
+/// Counters of the structural changes to the entities that may be the targets of pairs of
+/// [`Traversable`](crate::component::Traversable) relationships. See
+/// [`Archetypes::traversal_generations`].
+///
+/// Each counter only changes; compare it with an earlier value to find out whether such a change
+/// happened since.
+#[derive(Debug, Default)]
+pub struct TraversalGenerations {
+    any: u32,
+    despawns: u32,
+    /// Ids that a target gained or lost, with the wildcards of such pairs, and [`WILDCARD`].
+    ids: HashMap<ComponentId, u32>,
+}
+
+impl TraversalGenerations {
+    /// Changes when a target changes archetype or is despawned.
+    #[inline]
+    pub fn any(&self) -> u32 {
+        self.any
+    }
+
+    /// Changes when a target is despawned.
+    #[inline]
+    pub fn despawns(&self) -> u32 {
+        self.despawns
+    }
+
+    /// Changes when a target that changes archetype gains or loses `id`. For a wildcard `(R, *)`,
+    /// `(*, T)` or `(*, *)`, when it gains or loses a pair that the wildcard matches. For
+    /// [`WILDCARD`], when any target changes archetype.
+    #[inline]
+    pub fn id(&self, id: ComponentId) -> u32 {
+        self.ids.get(&id).copied().unwrap_or(0)
+    }
+
+    /// Records that `entity` moved from the archetype `old` to `new`, if it may be a target.
+    #[inline]
+    pub(crate) fn note_move(
+        &mut self,
+        components: &Components,
+        entity: Entity,
+        old: &Archetype,
+        new: &Archetype,
+    ) {
+        if components.is_traversable_target(entity) {
+            self.record_move(components, old, new);
+        }
+    }
+
+    #[cold]
+    fn record_move(&mut self, components: &Components, old: &Archetype, new: &Archetype) {
+        self.any = self.any.wrapping_add(1);
+        self.bump(WILDCARD);
+        for (from, to) in [(old, new), (new, old)] {
+            for &id in from.components() {
+                if to.contains(id) {
+                    continue;
+                }
+                self.bump(id);
+                if let Some(ComponentKind::Pair {
+                    relationship,
+                    target,
+                    ..
+                }) = components.get_info(id).map(ComponentInfo::kind)
+                {
+                    let wildcards = [
+                        components.relationship_wildcard(relationship),
+                        components.target_wildcard(target),
+                        Some(WILDCARD_PAIR),
+                    ];
+                    for wildcard in wildcards.into_iter().flatten() {
+                        self.bump(wildcard);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Records that `entity` is despawned, if it may be a target.
+    #[inline]
+    pub(crate) fn note_despawn(&mut self, components: &Components, entity: Entity) {
+        if components.is_traversable_target(entity) {
+            self.any = self.any.wrapping_add(1);
+            self.despawns = self.despawns.wrapping_add(1);
+        }
+    }
+
+    fn bump(&mut self, id: ComponentId) {
+        let generation = self.ids.entry(id).or_default();
+        *generation = generation.wrapping_add(1);
+    }
 }
 
 /// Where an id is in an [`Archetype`]: one record of a [`ComponentRecord`].
@@ -1230,7 +1323,7 @@ impl Archetypes {
             last_removal: ArchetypeGeneration::initial(),
             by_components: Default::default(),
             by_component: Default::default(),
-            traversal_generation: 0,
+            traversal: TraversalGenerations::default(),
         };
         // SAFETY: Empty archetype has no components
         unsafe {
@@ -1266,23 +1359,22 @@ impl Archetypes {
 
     /// Returns a counter that changes whenever an entity that may be the target of a pair of a
     /// [`Traversable`](crate::component::Traversable) relationship changes archetype or is
-    /// despawned.
-    ///
-    /// Traversal terms such as [`Up<D, Pair<R>>`](crate::query::Up) cache, per table, the
-    /// ancestor they read from. Each ancestor is such a target, so the cache is valid while this
-    /// counter and [`Self::last_removal`] stay the same and no archetype is created.
+    /// despawned. Shorthand for `self.traversal_generations().any()`.
     #[inline]
     pub fn traversal_generation(&self) -> u32 {
-        self.traversal_generation
+        self.traversal.any
     }
 
-    /// Changes [`Self::traversal_generation`] if `entity` may be the target of a pair of a
-    /// traversable relationship. Call it when `entity` changes archetype or is despawned.
+    /// Returns the counters that tell traversal terms which structural changes happened to the
+    /// targets of pairs of [`Traversable`](crate::component::Traversable) relationships.
+    ///
+    /// Traversal terms such as [`Up<D, Pair<R>>`](crate::query::Up) cache, per table, the
+    /// ancestor they read from. Each ancestor is such a target, so the cache is valid while no
+    /// archetype is freed (see [`Self::last_removal`]), no target is despawned, and no target
+    /// gains or loses a component the cached results depend on.
     #[inline]
-    pub(crate) fn note_structural_change(&mut self, components: &Components, entity: Entity) {
-        if components.is_traversable_target(entity) {
-            self.traversal_generation = self.traversal_generation.wrapping_add(1);
-        }
+    pub fn traversal_generations(&self) -> &TraversalGenerations {
+        &self.traversal
     }
 
     /// Returns the live archetypes created at or after `generation`, in creation order.
