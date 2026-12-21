@@ -9,8 +9,8 @@ use crate::{
     entity::{Entities, Entity, EntityLocation},
     query::{
         access_iter::{EcsAccessLevel, EcsAccessType},
-        Access, ErasedQueryState, FilteredAccess, FilteredAccessSet, QueryFilter, QueryState,
-        WorldQuery,
+        Access, ErasedQueryState, FilteredAccess, FilteredAccessSet, MatchTerm, MatchedId,
+        QueryFilter, QueryState, WorldQuery,
     },
     storage::{ComponentSparseSet, Table, TableId, TableRow},
     system::Query,
@@ -19,6 +19,7 @@ use crate::{
         FilteredEntityMut, FilteredEntityRef, Mut, Ref, World,
     },
 };
+use alloc::vec::Vec;
 use bevy_ptr::ThinSlicePtr;
 use bevy_utils::prelude::DebugName;
 use core::{cell::UnsafeCell, iter, marker::PhantomData, ops::Range, panic::Location};
@@ -3809,6 +3810,27 @@ unsafe impl<T: WorldQuery> WorldQuery for Option<T> {
     fn update_archetypes(state: &mut Self::State, world: UnsafeWorldCell) {
         T::update_archetypes(state, world);
     }
+
+    fn init_match_terms(state: &mut Self::State, terms: &mut Vec<MatchTerm>) {
+        let start = terms.len();
+        T::init_match_terms(state, terms);
+        for term in &mut terms[start..] {
+            term.optional = true;
+        }
+    }
+
+    #[inline]
+    unsafe fn set_match<'w>(
+        fetch: &mut Self::Fetch<'w>,
+        state: &Self::State,
+        matched: &[MatchedId],
+    ) {
+        if fetch.matches {
+            // SAFETY: The invariants are upheld by the caller, and `set_archetype` was called on
+            // the inner fetch because it matches.
+            unsafe { T::set_match(&mut fetch.fetch, state, matched) };
+        }
+    }
 }
 
 // SAFETY: defers to soundness of `T: WorldQuery` impl
@@ -4357,6 +4379,27 @@ macro_rules! impl_anytuple_fetch {
 
             fn update_archetypes(state: &mut Self::State, world: UnsafeWorldCell) {
                 <($(Option<$name>,)*)>::update_archetypes(state, world);
+            }
+
+            fn init_match_terms(state: &mut Self::State, terms: &mut Vec<MatchTerm>) {
+                <($(Option<$name>,)*)>::init_match_terms(state, terms);
+            }
+
+            #[inline]
+            unsafe fn set_match<'w>(
+                _fetch: &mut Self::Fetch<'w>,
+                _state: &Self::State,
+                _matched: &[MatchedId],
+            ) {
+                let ($($name,)*) = _fetch;
+                let ($($state,)*) = _state;
+                $(
+                    if $name.1 {
+                        // SAFETY: The invariants are upheld by the caller, and `set_archetype`
+                        // was called on the inner fetch because it matches.
+                        unsafe { $name::set_match(&mut $name.0, $state, _matched); }
+                    }
+                )*
             }
         }
 

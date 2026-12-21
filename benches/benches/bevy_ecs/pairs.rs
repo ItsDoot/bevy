@@ -1,4 +1,7 @@
-use bevy_ecs::{prelude::*, query::Pairs};
+use bevy_ecs::{
+    prelude::*,
+    query::{PairMatch, Pairs},
+};
 use core::hint::black_box;
 use criterion::{criterion_group, BatchSize, Criterion};
 
@@ -44,8 +47,9 @@ fn insert_pairs_distinct_targets(c: &mut Criterion) {
     group.finish();
 }
 
-/// Iterates `Pairs<&Rel>` over 10,000 entities with 1, 4 and 16 pairs each, next to `&Plain` on
-/// the same entities for comparison.
+/// Iterates `Pairs<&Rel>` over 10,000 entities with 1, 4 and 16 pairs each, next to
+/// `PairMatch<&Rel>` through `iter_matches`, which yields one item per pair, and `&Plain` on the
+/// same entities for comparison.
 fn iterate_pairs(c: &mut Criterion) {
     let mut group = c.benchmark_group("pairs_iterate");
     group.warm_up_time(core::time::Duration::from_millis(500));
@@ -75,6 +79,20 @@ fn iterate_pairs(c: &mut Criterion) {
                 black_box(sum);
             });
         });
+
+        let mut matches = world.query::<PairMatch<&Rel>>();
+        group.bench_function(
+            format!("{pairs_per_entity}_pairs_iter_matches"),
+            |bencher| {
+                bencher.iter(|| {
+                    let mut sum = 0;
+                    for (_, rel) in matches.iter_matches(&world) {
+                        sum += rel.0;
+                    }
+                    black_box(sum);
+                });
+            },
+        );
 
         let mut plain = world.query::<&Plain>();
         group.bench_function(format!("{pairs_per_entity}_pairs_plain"), |bencher| {

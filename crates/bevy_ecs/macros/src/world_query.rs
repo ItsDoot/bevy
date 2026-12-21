@@ -187,6 +187,20 @@ pub(crate) fn world_query_impl(
             fn update_archetypes(_state: &mut Self::State, _world: #path::world::unsafe_world_cell::UnsafeWorldCell) {
                 #(<#field_types>::update_archetypes(&mut _state.#field_aliases, _world);)*
             }
+
+            fn init_match_terms(_state: &mut Self::State, _terms: &mut #path::__macro_exports::Vec<#path::query::MatchTerm>) {
+                #(<#field_types>::init_match_terms(&mut _state.#field_aliases, _terms);)*
+            }
+
+            /// SAFETY: we call `set_match` for each member, after `set_archetype` was called for each
+            #[inline]
+            unsafe fn set_match<'__w>(
+                _fetch: &mut <Self as #path::query::WorldQuery>::Fetch<'__w>,
+                _state: &Self::State,
+                _matched: &[#path::query::MatchedId],
+            ) {
+                #(<#field_types>::set_match(&mut _fetch.#field_aliases, &_state.#field_aliases, _matched);)*
+            }
         }
     }
 }

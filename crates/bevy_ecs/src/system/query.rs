@@ -7,9 +7,9 @@ use crate::{
     query::{
         ArchetypeFilter, ContiguousQueryData, IterQueryData, NopWorldQuery, QueryCombinationIter,
         QueryContiguousIter, QueryContiguousParIter, QueryData, QueryEntityError, QueryFilter,
-        QueryIter, QueryManyIter, QueryManyUniqueIter, QueryNotDenseError, QueryParIter,
-        QueryParManyIter, QueryParManyUniqueIter, QuerySingleError, QueryState, ROQueryItem,
-        ReadOnlyQueryData, SingleEntityQueryData,
+        QueryIter, QueryManyIter, QueryManyUniqueIter, QueryMatchIter, QueryNotDenseError,
+        QueryParIter, QueryParManyIter, QueryParManyUniqueIter, QuerySingleError, QueryState,
+        ROQueryItem, ReadOnlyQueryData, SingleEntityQueryData,
     },
     world::unsafe_world_cell::UnsafeWorldCell,
 };
@@ -755,6 +755,63 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
         // - We consume the query, so mutable queries cannot alias.
         //   Read-only queries are `Copy`, but may alias themselves.
         unsafe { QueryIter::new(self.world, self.state, self.last_run, self.this_run) }
+    }
+
+    /// Returns an [`Iterator`] over the read-only query items, with one item per entity and
+    /// wildcard match.
+    ///
+    /// A wildcard term such as [`PairMatch<Pair<R>>`](crate::query::PairMatch) matches each pair
+    /// of `R` on an entity. [`iter`](Self::iter) yields each entity once, with each term resolved
+    /// to its first match; this yields each entity once per combination of its terms' matches.
+    /// Terms in [`MatchMode::First`](crate::query::MatchMode::First) keep only their first match.
+    /// A query without wildcard terms yields the same items as [`iter`](Self::iter).
+    ///
+    /// For each matched archetype, the combinations are in the order of the archetype's
+    /// components, with the last term varying fastest.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use bevy_ecs::{prelude::*, query::{Pair, PairMatch}};
+    /// #[derive(Component)]
+    /// struct Eats;
+    ///
+    /// fn diets(query: Query<(Entity, PairMatch<Pair<Eats>>)>) {
+    ///     for (entity, eats) in query.iter_matches() {
+    ///         println!("{entity} eats {}", eats.target);
+    ///     }
+    /// }
+    /// # bevy_ecs::system::assert_is_system(diets);
+    /// ```
+    ///
+    /// # See also
+    ///
+    /// [`iter_matches_mut`](Self::iter_matches_mut) for mutable query items.
+    #[inline]
+    pub fn iter_matches(&self) -> QueryMatchIter<'_, 's, D::ReadOnly, F> {
+        self.as_readonly().iter_matches_inner()
+    }
+
+    /// Returns a [`QueryMatchIter`] over the query items, with one item per entity and wildcard
+    /// match, like [`iter_matches`](Self::iter_matches).
+    ///
+    /// An entity can be yielded more than once, so with mutable data the iterator is not an
+    /// [`Iterator`]: read it with [`QueryMatchIter::fetch_next`], which keeps one item alive at a
+    /// time.
+    #[inline]
+    pub fn iter_matches_mut(&mut self) -> QueryMatchIter<'_, 's, D, F> {
+        self.reborrow().iter_matches_inner()
+    }
+
+    /// Returns a [`QueryMatchIter`] over the query items, with the actual "inner" world
+    /// lifetime. See [`iter_matches`](Self::iter_matches).
+    #[inline]
+    pub fn iter_matches_inner(self) -> QueryMatchIter<'w, 's, D, F> {
+        // SAFETY:
+        // - `self.world` has permission to access the required components.
+        // - We consume the query, so mutable queries cannot alias. A mutable `QueryMatchIter`
+        //   only yields items through `fetch_next`, so its items cannot alias either.
+        unsafe { QueryMatchIter::new(self.world, self.state, self.last_run, self.this_run) }
     }
 
     /// Returns a [`QueryCombinationIter`] over all combinations of `K` read-only query items without repetition.
@@ -1910,17 +1967,15 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
                 .tables
                 .get(location.table_id)
                 .unwrap_unchecked();
-            D::set_archetype(
+            self.state.set_archetype_fetch(
                 &mut fetch,
-                &self.state.fetch_state,
                 location.archetype_id,
                 archetype,
                 location.table_id,
                 table,
             );
-            F::set_archetype(
+            self.state.set_archetype_filter(
                 &mut filter,
-                &self.state.filter_state,
                 location.archetype_id,
                 archetype,
                 location.table_id,

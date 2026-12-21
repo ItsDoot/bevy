@@ -14,7 +14,7 @@ use crate::{
     change_detection::{MaybeLocation, Tick},
     component::{
         ComponentId, ComponentKind, Components, ComponentsRegistrator,
-        RequiredComponentConstructor, StorageType,
+        RequiredComponentConstructor, StorageType, ANY, WILDCARD,
     },
     entity::Entity,
     storage::{SparseSetIndex, SparseSets, Storages, Table, TableRow},
@@ -122,6 +122,13 @@ impl BundleInfo {
         for &component_id in &component_ids {
             // SAFETY: caller has verified that all ids are valid
             let info = unsafe { components.get_info_unchecked(component_id) };
+            assert!(
+                component_id != WILDCARD
+                    && component_id != ANY
+                    && !matches!(info.kind(), ComponentKind::Wildcard { .. }),
+                "wildcard {} cannot be stored on an entity",
+                info.name()
+            );
 
             for (&required_id, required_component) in &info.required_components().all {
                 depth_first_components
@@ -632,11 +639,6 @@ fn initialize_dynamic_bundle(
                 "init_dynamic_info called with component id {id:?} which doesn't exist in this world"
             )
         });
-        assert!(
-            !matches!(info.kind(), ComponentKind::Wildcard { .. }),
-            "wildcard {} cannot be stored on an entity",
-            info.name()
-        );
         info.storage_type()
     }).collect();
 

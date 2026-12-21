@@ -1,0 +1,15 @@
+error[E0599]: the method `collect` exists for struct `QueryMatchIter<'_, '_, (&mut Position, PairMatch<&Eats>), ()>`, but its trait bounds were not satisfied
+  --> tests/ui/query_iter_matches_mut_iterator_safety.rs:12:50
+   |
+12 |     let items: Vec<_> = query.iter_matches_mut().collect();
+   |                                                  ^^^^^^^ method cannot be called due to unsatisfied trait bounds
+   |
+   = note: the following trait bounds were not satisfied:
+           `(&mut Position, PairMatch<&Eats>): ReadOnlyQueryData`
+           which is required by `QueryMatchIter<'_, '_, (&mut Position, PairMatch<&Eats>), ()>: Iterator`
+           `QueryMatchIter<'_, '_, (&mut Position, PairMatch<&Eats>), ()>: Iterator`
+           which is required by `&mut QueryMatchIter<'_, '_, (&mut Position, PairMatch<&Eats>), ()>: Iterator`
+
+error: aborting due to 1 previous error
+
+For more information about this error, try `rustc --explain E0599`.

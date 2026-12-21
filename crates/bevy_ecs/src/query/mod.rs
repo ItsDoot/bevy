@@ -12,6 +12,7 @@ mod error;
 mod fetch;
 mod filter;
 mod iter;
+mod match_term;
 mod pair;
 mod par_iter;
 mod state;
@@ -25,8 +26,11 @@ pub use error::*;
 pub use fetch::*;
 pub use filter::*;
 pub use iter::*;
+pub(crate) use match_term::{first_match_row, is_match_term_id, MatchCache};
+pub use match_term::{MatchMode, MatchTerm, MatchedId, MatchedIds, MAX_MATCH_TERMS};
 pub use pair::{
-    Pair, PairFirst, PairSecond, PairTermState, PairValueData, Pairs, PairsFetch, PairsIter,
+    Each, First, Matched, MatchedPair, Pair, PairFirst, PairMatch, PairMatchFetch, PairMatchMode,
+    PairMatchState, PairSecond, PairTermState, PairValueData, Pairs, PairsFetch, PairsIter,
     PairsIterMut, PairsState, WithPair, WithoutPair,
 };
 pub use par_iter::*;

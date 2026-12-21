@@ -37,11 +37,11 @@ use crate::{
         CheckChangeTicks, ComponentTicks, ComponentTicksMut, MaybeLocation, MutUntyped, Tick,
     },
     component::{
-        retire_component, Component, ComponentDescriptor, ComponentId, ComponentInfo,
+        retire_component, Any, Component, ComponentDescriptor, ComponentId, ComponentInfo,
         ComponentLayout, Components, ComponentsQueuedRegistrator, ComponentsRegistrator,
         IsComponent, Mutable, OnDespawnComponent, PairOf, RequiredComponents,
-        RequiredComponentsError, Wildcard, COMPONENT_LAYOUT, FIRST_USER_COMPONENT, IS_COMPONENT,
-        NAME, WILDCARD,
+        RequiredComponentsError, Wildcard, ANY, COMPONENT_LAYOUT, FIRST_USER_COMPONENT,
+        IS_COMPONENT, NAME, WILDCARD, WILDCARD_PAIR,
     },
     entity::{Entities, Entity, EntityAllocator, EntityNotSpawnedError, SpawnError},
     entity_disabling::DefaultQueryFilters,
@@ -190,6 +190,10 @@ impl World {
         assert_eq!(NAME, name);
         let wildcard = registrator.register_component::<Wildcard>();
         assert_eq!(WILDCARD, wildcard);
+        let wildcard_pair = registrator.register_wildcard_pair();
+        assert_eq!(WILDCARD_PAIR, wildcard_pair);
+        let any = registrator.register_component::<Any>();
+        assert_eq!(ANY, any);
 
         // Low ids up to `FIRST_USER_COMPONENT` are reserved for builtins.
         self.entity_allocator

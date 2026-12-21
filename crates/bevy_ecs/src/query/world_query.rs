@@ -2,10 +2,11 @@ use crate::{
     archetype::{Archetype, ArchetypeId},
     change_detection::Tick,
     component::{ComponentId, Components},
-    query::{FilteredAccess, FilteredAccessSet},
+    query::{FilteredAccess, FilteredAccessSet, MatchTerm, MatchedId},
     storage::{Table, TableId},
     world::{unsafe_world_cell::UnsafeWorldCell, World},
 };
+use alloc::vec::Vec;
 use variadics_please::all_tuples;
 
 /// Types that can be used as parameters in a [`Query`].
@@ -160,6 +161,44 @@ pub unsafe trait WorldQuery {
     /// Called when the query state is updating its archetype cache.
     /// This can be used by nested queries to update their internal archetype caches.
     fn update_archetypes(state: &mut Self::State, world: UnsafeWorldCell);
+
+    /// Pushes the wildcard [`MatchTerm`]s of this query to `terms`, in term order, and records
+    /// in `state` the index of each term it pushes.
+    ///
+    /// A query made of other queries forwards this to each of them in order, and marks the terms
+    /// of optional subqueries as [`optional`](MatchTerm::optional). The default pushes nothing.
+    ///
+    /// The [`QueryState`](crate::query::QueryState) calls this once, after [`init_state`] or
+    /// [`get_state`], for the data and then the filter. It then gives each archetype's resolved
+    /// matches to [`set_match`].
+    ///
+    /// [`init_state`]: Self::init_state
+    /// [`get_state`]: Self::get_state
+    /// [`set_match`]: Self::set_match
+    fn init_match_terms(_state: &mut Self::State, _terms: &mut Vec<MatchTerm>) {}
+
+    /// Adjusts the fetch to one result of the current archetype: `matched` holds the id that
+    /// each [`MatchTerm`] of the query resolved to, indexed as [`init_match_terms`] recorded.
+    ///
+    /// The default does nothing.
+    ///
+    /// # Safety
+    ///
+    /// - [`set_archetype`] must have been called on `fetch` with the current archetype.
+    /// - `matched` must hold, at each index that [`init_match_terms`] recorded in `state`, an id
+    ///   of the current archetype that the term matches, with its column, or the term's own
+    ///   wildcard with no column if the term is optional and matches nothing in the archetype.
+    /// - `state` must be the [`State`](Self::State) that `fetch` was initialized with.
+    ///
+    /// [`init_match_terms`]: Self::init_match_terms
+    /// [`set_archetype`]: Self::set_archetype
+    #[inline]
+    unsafe fn set_match<'w>(
+        _fetch: &mut Self::Fetch<'w>,
+        _state: &Self::State,
+        _matched: &[MatchedId],
+    ) {
+    }
 }
 
 macro_rules! impl_tuple_world_query {
@@ -261,6 +300,23 @@ macro_rules! impl_tuple_world_query {
             fn update_archetypes(state: &mut Self::State, _world: UnsafeWorldCell) {
                 let ($($name,)*) = state;
                 $($name::update_archetypes($name, _world);)*
+            }
+
+            fn init_match_terms(state: &mut Self::State, _terms: &mut Vec<MatchTerm>) {
+                let ($($name,)*) = state;
+                $($name::init_match_terms($name, _terms);)*
+            }
+
+            #[inline]
+            unsafe fn set_match<'w>(
+                fetch: &mut Self::Fetch<'w>,
+                state: &Self::State,
+                _matched: &[MatchedId],
+            ) {
+                let ($($name,)*) = fetch;
+                let ($($state,)*) = state;
+                // SAFETY: The invariants are upheld by the caller.
+                $(unsafe { $name::set_match($name, $state, _matched); })*
             }
         }
     };

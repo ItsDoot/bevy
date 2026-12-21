@@ -1,11 +1,13 @@
 use core::marker::PhantomData;
 
+use alloc::vec::Vec;
+
 use crate::{
-    component::{ComponentId, StorageType},
+    component::{ComponentId, StorageType, ANY, WILDCARD},
     prelude::*,
 };
 
-use super::{FilteredAccess, QueryData, QueryFilter};
+use super::{is_match_term_id, FilteredAccess, MatchMode, MatchTerm, QueryData, QueryFilter};
 
 /// Builder struct to create [`QueryState`] instances at runtime.
 ///
@@ -40,6 +42,7 @@ pub struct QueryBuilder<'w, D: QueryData = (), F: QueryFilter = ()> {
     world: &'w mut World,
     or: bool,
     first: bool,
+    match_terms: Vec<MatchTerm>,
     _marker: PhantomData<(D, F)>,
 }
 
@@ -67,6 +70,7 @@ impl<'w, D: QueryData, F: QueryFilter> QueryBuilder<'w, D, F> {
             world,
             or: false,
             first: false,
+            match_terms: Vec::new(),
             _marker: PhantomData,
         }
     }
@@ -187,12 +191,101 @@ impl<'w, D: QueryData, F: QueryFilter> QueryBuilder<'w, D, F> {
         self
     }
 
+    /// Adds a wildcard term for the pair `(relationship, target)`, which returns one result per
+    /// matching pair through [`QueryState::iter_matches`], and filters the query to entities
+    /// with at least one matching pair.
+    ///
+    /// Either part can be [`WILDCARD`] (`*`), for one result per match, or [`ANY`] (`_`), for at
+    /// most one result: the first match. A pair with neither is an ordinary
+    /// [`with_id`](Self::with_id) and adds no term.
+    ///
+    /// The term reads no data. Read the id each term resolved to with
+    /// [`Matched`](crate::query::Matched): the terms of `D` and `F` come first, then the
+    /// builder's in call order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `target` is not spawned, or if `relationship` is not a registered component
+    /// (see [`World::register_pair`]).
+    pub fn match_pair(&mut self, relationship: ComponentId, target: Entity) -> &mut Self {
+        let any = relationship == ANY || target == ANY.entity();
+        let relationship = if relationship == ANY {
+            WILDCARD
+        } else {
+            relationship
+        };
+        let target = if target == ANY.entity() {
+            WILDCARD.entity()
+        } else {
+            target
+        };
+        let id = self.world.register_pair(relationship, target);
+        if relationship != WILDCARD && target != WILDCARD.entity() {
+            return self.with_id(id);
+        }
+        let mode = if any {
+            MatchMode::First
+        } else {
+            MatchMode::Each
+        };
+        self.push_match_term(MatchTerm::new(id, mode))
+    }
+
+    /// Adds a wildcard term for `id`, which returns one result per match through
+    /// [`QueryState::iter_matches`], and filters the query to entities with at least one match.
+    ///
+    /// `id` is one of [`WILDCARD`] (`*`, every component), [`WILDCARD_PAIR`] (`(*, *)`, every
+    /// pair), `(R, *)` or `(*, T)`. [`ANY`] (`_`) on its own returns at most one result, so it
+    /// is an ordinary [`with_id(WILDCARD)`](Self::with_id) and adds no term.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is none of these.
+    ///
+    /// [`WILDCARD_PAIR`]: crate::component::WILDCARD_PAIR
+    pub fn match_id(&mut self, id: ComponentId) -> &mut Self {
+        if id == ANY {
+            return self.with_id(WILDCARD);
+        }
+        assert!(
+            is_match_term_id(self.world.components(), id),
+            "`match_id` takes a wildcard, and {id:?} is not one"
+        );
+        self.push_match_term(MatchTerm::new(id, MatchMode::Each))
+    }
+
+    fn push_match_term(&mut self, term: MatchTerm) -> &mut Self {
+        self.with_id(term.id);
+        self.match_terms.push(MatchTerm {
+            optional: self.or,
+            ..term
+        });
+        self
+    }
+
+    /// Adds the match terms of a nested builder, as optional if `optional`.
+    fn extend_match_terms(&mut self, terms: Vec<MatchTerm>, optional: bool) {
+        self.match_terms
+            .extend(terms.into_iter().map(|term| MatchTerm {
+                optional: term.optional || optional,
+                ..term
+            }));
+    }
+
+    /// The wildcard match terms added by [`match_pair`](Self::match_pair) and
+    /// [`match_id`](Self::match_id), in call order.
+    pub fn match_terms(&self) -> &[MatchTerm] {
+        &self.match_terms
+    }
+
     /// Takes a function over mutable access to a [`QueryBuilder`], calls that function
     /// on an empty builder and then adds all accesses from that builder to self as optional.
     pub fn optional(&mut self, f: impl FnOnce(&mut QueryBuilder)) -> &mut Self {
         let mut builder = QueryBuilder::new(self.world);
         f(&mut builder);
         self.access.extend_access(builder.access());
+        let terms = core::mem::take(&mut builder.match_terms);
+        self.extend_match_terms(terms, true);
         self
     }
 
@@ -204,7 +297,9 @@ impl<'w, D: QueryData, F: QueryFilter> QueryBuilder<'w, D, F> {
         let mut builder = QueryBuilder::new(self.world);
         f(&mut builder);
         let access = builder.access().clone();
+        let terms = core::mem::take(&mut builder.match_terms);
         self.extend_access(access);
+        self.extend_match_terms(terms, self.or);
         self
     }
 
@@ -235,6 +330,8 @@ impl<'w, D: QueryData, F: QueryFilter> QueryBuilder<'w, D, F> {
         builder.first = true;
         f(&mut builder);
         self.access.extend(builder.access());
+        let terms = core::mem::take(&mut builder.match_terms);
+        self.extend_match_terms(terms, true);
         self
     }
 

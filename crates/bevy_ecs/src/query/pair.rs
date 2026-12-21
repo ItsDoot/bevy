@@ -3,7 +3,46 @@
 //! A query names the pairs of a relationship `R` through the wildcard `(R, *)`. Access to any
 //! pair of `R` is recorded as access to `(R, *)`, so two systems that write different pairs of
 //! the same relationship do not run in parallel.
+//!
+//! There are two ways to read every pair of `R`:
+//! - [`Pairs<&R>`](Pairs) yields one item per entity, holding an iterator over all of the
+//!   entity's pairs of `R`. Use it with any query method, including mutable iteration, `get`
+//!   and parallel iteration.
+//! - [`PairMatch<&R>`](PairMatch) is one result per pair, as in flecs:
+//!   [`Query::iter_matches`](crate::system::Query::iter_matches) yields each entity once per
+//!   pair of `R`. Use it to combine pairs with other terms, such as two `PairMatch` terms, whose
+//!   results are every combination of their pairs. Every other query method yields one item per
+//!   entity, with its first pair. With mutable data, read the results with
+//!   [`QueryMatchIter::fetch_next`](crate::query::QueryMatchIter::fetch_next), since an
+//!   entity's items must not be alive at once.
+//!
+//! [`PairMatch<Pair<R>>`](PairMatch) reports which pair matched without reading it, and
+//! [`Matched`] reports the id of every wildcard term, including those added at runtime with
+//! [`QueryBuilder::match_pair`](crate::query::QueryBuilder::match_pair) and
+//! [`QueryBuilder::match_id`](crate::query::QueryBuilder::match_id): `(*, T)`, `(*, *)` and
+//! `*`.
+//!
+//! ```
+//! # use bevy_ecs::{prelude::*, query::{Pair, PairMatch}};
+//! #[derive(Component)]
+//! struct Eats;
+//!
+//! let mut world = World::new();
+//! let [apples, pears] = [(); 2].map(|_| world.spawn_empty().id());
+//! let e = world
+//!     .spawn_empty()
+//!     .insert_pair(apples, Eats)
+//!     .insert_pair(pears, Eats)
+//!     .id();
+//!
+//! let mut query = world.query::<(Entity, PairMatch<Pair<Eats>>)>();
+//! for (entity, eats) in query.iter_matches(&world) {
+//!     println!("{entity} eats {}", eats.target);
+//! }
+//! assert_eq!(query.iter_matches(&world).count(), 2);
+//! ```
 
+use alloc::vec::Vec;
 use core::{iter::FusedIterator, marker::PhantomData, ptr::NonNull, slice};
 
 use crate::{
@@ -15,8 +54,9 @@ use crate::{
     entity::Entity,
     query::{
         access_iter::{EcsAccessLevel, EcsAccessType},
-        ArchetypeQueryData, FilteredAccess, FilteredAccessSet, Has, IterQueryData, QueryData,
-        QueryFilter, ReadOnlyQueryData, ReleaseStateQueryData, SingleEntityQueryData, WorldQuery,
+        ArchetypeQueryData, FilteredAccess, FilteredAccessSet, Has, IterQueryData, MatchMode,
+        MatchTerm, MatchedId, MatchedIds, QueryData, QueryFilter, ReadOnlyQueryData,
+        ReleaseStateQueryData, SingleEntityQueryData, WorldQuery,
     },
     storage::{SparseSets, Table, TableId, TableRow},
     world::{unsafe_world_cell::UnsafeWorldCell, Mut, Ref, World},
@@ -1103,6 +1143,638 @@ macro_rules! pair_term {
 pair_term!(PairFirst<D, T>, D::Value, T, PairPart::First);
 pair_term!(PairSecond<R, D>, R, D::Value, PairPart::Second);
 
+/// Query data for one pair of the relationship `R` per result: the wildcard term `(R, *)`, or
+/// `(R, _)` with [`First`].
+///
+/// `D` is [`Pair<R>`], which yields the pair's [`MatchedPair`] (its id, relationship and
+/// target), `&R`, which yields `(target, Ref<R>)`, or `&mut R`, which yields
+/// `(target, Mut<R>)`. The query matches entities with at least one pair of `R`.
+///
+/// [`Query::iter_matches`](crate::system::Query::iter_matches) yields one item per pair of `R`
+/// on each entity, or only the first with `M` = [`First`]. Every other way of reading the query,
+/// such as [`Query::iter`](crate::system::Query::iter) and [`Query::get`](crate::system::Query::get),
+/// yields one item per entity, with its first pair of `R` in component order. Use [`Pairs`] to
+/// read every pair of `R` inside one item instead.
+///
+/// Values are read as for [`Pairs`]: a zero-sized `R` is yielded for every pair, with the
+/// pair's change ticks. Access is recorded on `(R, *)`.
+///
+/// ```
+/// # use bevy_ecs::{prelude::*, query::{Pair, PairMatch}};
+/// #[derive(Component)]
+/// struct Eats;
+///
+/// let mut world = World::new();
+/// let [apples, pears] = [(); 2].map(|_| world.spawn_empty().id());
+/// let e = world
+///     .spawn_empty()
+///     .insert_pair(apples, Eats)
+///     .insert_pair(pears, Eats)
+///     .id();
+///
+/// let mut query = world.query::<(Entity, PairMatch<Pair<Eats>>)>();
+/// let foods: Vec<Entity> = query.iter_matches(&world).map(|(_, eats)| eats.target).collect();
+/// assert_eq!(foods, [apples, pears]);
+/// // One item per entity, with the first match.
+/// assert_eq!(query.iter(&world).count(), 1);
+/// ```
+pub struct PairMatch<D, M = Each>(PhantomData<(D, M)>);
+
+/// The [`MatchMode::Each`] mode of [`PairMatch`]: one result per matching pair, `(R, *)`.
+pub struct Each;
+
+/// The [`MatchMode::First`] mode of [`PairMatch`]: at most one result, for the first matching
+/// pair, `(R, _)`.
+pub struct First;
+
+/// [`Each`] or [`First`].
+pub trait PairMatchMode: sealed::Sealed {
+    /// The mode.
+    const MODE: MatchMode;
+}
+
+impl sealed::Sealed for Each {}
+
+impl PairMatchMode for Each {
+    const MODE: MatchMode = MatchMode::Each;
+}
+
+impl sealed::Sealed for First {}
+
+impl PairMatchMode for First {
+    const MODE: MatchMode = MatchMode::First;
+}
+
+/// The pair that a [`PairMatch<Pair<R>>`](PairMatch) term resolved to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MatchedPair {
+    /// The pair's id.
+    pub id: ComponentId,
+    /// The pair's relationship, `R`.
+    pub relationship: ComponentId,
+    /// The pair's target.
+    pub target: Entity,
+}
+
+/// The state of [`PairMatch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PairMatchState {
+    /// The relationship and its wildcard `(R, *)`.
+    pub pairs: PairsState,
+    /// The index of the term among the query's match terms.
+    pub term: u8,
+}
+
+impl PairMatchState {
+    fn new(pairs: PairsState) -> Self {
+        Self {
+            pairs,
+            term: u8::MAX,
+        }
+    }
+}
+
+/// The [`WorldQuery::Fetch`] type of [`PairMatch`].
+#[derive(Clone, Copy)]
+#[doc(hidden)]
+pub struct PairMatchFetch<'w> {
+    /// The pair of the current result, or `None` if the term matched nothing.
+    pair: Option<ArchetypePair>,
+    /// The table of the current archetype.
+    table: Option<&'w Table>,
+    sparse_sets: &'w SparseSets,
+    components: &'w Components,
+    last_run: Tick,
+    this_run: Tick,
+}
+
+impl<'w> PairMatchFetch<'w> {
+    /// Returns the current pair and the storage of `entity`, which is at `table_row` of the
+    /// current archetype's table.
+    #[inline]
+    fn get(&self, entity: Entity, table_row: TableRow) -> (&ArchetypePair, PairsStorage<'w>) {
+        let pair = self
+            .pair
+            .as_ref()
+            .expect("`set_match` is called before `fetch` on an archetype with a matching pair");
+        let storage = PairsStorage {
+            table: self
+                .table
+                .expect("`set_archetype` is called before `fetch`"),
+            sparse_sets: self.sparse_sets,
+            entity,
+            table_row,
+            last_run: self.last_run,
+            this_run: self.this_run,
+        };
+        (pair, storage)
+    }
+}
+
+/// Implements the parts of [`WorldQuery`] that every [`PairMatch`] shares. `$access` adds the
+/// term's access to `(R, *)`.
+macro_rules! pair_match_world_query {
+    ($access:expr) => {
+        type Fetch<'w> = PairMatchFetch<'w>;
+        type State = PairMatchState;
+
+        fn shrink_fetch<'wlong: 'wshort, 'wshort>(
+            fetch: Self::Fetch<'wlong>,
+        ) -> Self::Fetch<'wshort> {
+            fetch
+        }
+
+        #[inline]
+        unsafe fn init_fetch<'w, 's>(
+            world: UnsafeWorldCell<'w>,
+            _state: &'s Self::State,
+            last_run: Tick,
+            this_run: Tick,
+        ) -> Self::Fetch<'w> {
+            PairMatchFetch {
+                pair: None,
+                table: None,
+                // SAFETY: the query only reads the pairs it has access to, and the storage
+                // layout is not changed while the fetch lives.
+                sparse_sets: unsafe { &world.storages().sparse_sets },
+                components: world.components(),
+                last_run,
+                this_run,
+            }
+        }
+
+        // The pairs of `R` differ between archetypes that share a table.
+        const IS_DENSE: bool = false;
+
+        #[inline]
+        unsafe fn set_archetype<'w, 's>(
+            fetch: &mut Self::Fetch<'w>,
+            _state: &'s Self::State,
+            _archetype_id: ArchetypeId,
+            _archetype: &'w Archetype,
+            _table_id: TableId,
+            table: &'w Table,
+        ) {
+            fetch.table = Some(table);
+            fetch.pair = None;
+        }
+
+        #[inline]
+        unsafe fn set_table<'w, 's>(
+            _fetch: &mut Self::Fetch<'w>,
+            _state: &'s Self::State,
+            _table_id: TableId,
+            _table: &'w Table,
+        ) {
+            unreachable!("`PairMatch` is not dense");
+        }
+
+        fn update_component_access(state: &Self::State, access: &mut FilteredAccess) {
+            let add: fn(&PairsState, &mut FilteredAccess) = $access;
+            add(&state.pairs, access);
+        }
+
+        fn init_nested_access(
+            _state: &Self::State,
+            _component_access_set: &mut FilteredAccessSet,
+        ) -> Result<(), FilteredAccessSet> {
+            Ok(())
+        }
+
+        fn init_state(world: &mut World) -> Self::State {
+            PairMatchState::new(PairsState::init::<R>(world))
+        }
+
+        fn get_state(components: &Components) -> Option<Self::State> {
+            PairsState::get::<R>(components).map(PairMatchState::new)
+        }
+
+        fn matches_component_set(
+            state: &Self::State,
+            set_contains_id: &impl Fn(ComponentId) -> bool,
+        ) -> bool {
+            set_contains_id(state.pairs.wildcard)
+        }
+
+        fn update_archetypes(_state: &mut Self::State, _world: UnsafeWorldCell) {}
+
+        fn init_match_terms(state: &mut Self::State, terms: &mut Vec<MatchTerm>) {
+            state.term = terms.len().try_into().unwrap_or(u8::MAX);
+            terms.push(MatchTerm::new(state.pairs.wildcard, M::MODE));
+        }
+
+        #[inline]
+        unsafe fn set_match<'w>(
+            fetch: &mut Self::Fetch<'w>,
+            state: &Self::State,
+            matched: &[MatchedId],
+        ) {
+            let matched = matched[state.term as usize];
+            fetch.pair = if matched.id == state.pairs.wildcard {
+                // An optional term that matched nothing.
+                None
+            } else {
+                let (relationship, target) = fetch
+                    .components
+                    .pair_parts(matched.id)
+                    .expect("a wildcard of a relationship matches its pairs");
+                debug_assert!(
+                    size_of::<R>() == 0
+                        || fetch.components.pair_type(matched.id) == Some(PairType::Relationship),
+                    "every pair of a relationship that has a size stores the relationship"
+                );
+                Some(ArchetypePair {
+                    id: matched.id,
+                    relationship,
+                    target,
+                    column: matched.column,
+                })
+            };
+        }
+    };
+}
+
+// SAFETY:
+// `fetch` reads no component.
+// `update_component_access` adds a `With` filter for `(R, *)`.
+// This is sound because `matches_component_set` returns whether the set matches `(R, *)`.
+unsafe impl<R: Component, M: PairMatchMode> WorldQuery for PairMatch<Pair<R>, M> {
+    pair_match_world_query!(|state, access| access.and_with(state.wildcard));
+}
+
+// SAFETY: `Self` is the same as `Self::ReadOnly`
+unsafe impl<R: Component, M: PairMatchMode> QueryData for PairMatch<Pair<R>, M> {
+    const IS_READ_ONLY: bool = true;
+    const IS_ARCHETYPAL: bool = true;
+    type ReadOnly = Self;
+    type Item<'w, 's> = MatchedPair;
+
+    fn shrink<'wlong: 'wshort, 'wshort, 's>(
+        item: Self::Item<'wlong, 's>,
+    ) -> Self::Item<'wshort, 's> {
+        item
+    }
+
+    #[inline]
+    unsafe fn fetch<'w, 's>(
+        _state: &'s Self::State,
+        fetch: &mut Self::Fetch<'w>,
+        entity: Entity,
+        table_row: TableRow,
+    ) -> Option<Self::Item<'w, 's>> {
+        let (pair, _) = fetch.get(entity, table_row);
+        Some(MatchedPair {
+            id: pair.id,
+            relationship: pair.relationship,
+            target: pair.target,
+        })
+    }
+
+    fn iter_access(_state: &Self::State) -> impl Iterator<Item = EcsAccessType<'_>> {
+        core::iter::empty()
+    }
+}
+
+// SAFETY:
+// `fetch` reads the current pair of `R` on the current entity.
+// This is sound because `update_component_access` adds read access to `(R, *)`, which stands for
+// every pair of `R`, and panics when appropriate.
+// `update_component_access` adds a `With` filter for `(R, *)`.
+// This is sound because `matches_component_set` returns whether the set matches `(R, *)`.
+unsafe impl<R: Component, M: PairMatchMode> WorldQuery for PairMatch<&R, M> {
+    pair_match_world_query!(|state, access| {
+        assert!(
+            !access.access().has_write(state.wildcard),
+            "PairMatch<&{}> conflicts with a previous access in this query. Shared access cannot coincide with exclusive access.",
+            DebugName::type_name::<R>(),
+        );
+        access.add_read(state.wildcard);
+    });
+}
+
+// SAFETY: `Self` is the same as `Self::ReadOnly`
+unsafe impl<R: Component, M: PairMatchMode> QueryData for PairMatch<&R, M> {
+    const IS_READ_ONLY: bool = true;
+    const IS_ARCHETYPAL: bool = true;
+    type ReadOnly = Self;
+    type Item<'w, 's> = (Entity, Ref<'w, R>);
+
+    fn shrink<'wlong: 'wshort, 'wshort, 's>(
+        item: Self::Item<'wlong, 's>,
+    ) -> Self::Item<'wshort, 's> {
+        item
+    }
+
+    #[inline]
+    unsafe fn fetch<'w, 's>(
+        _state: &'s Self::State,
+        fetch: &mut Self::Fetch<'w>,
+        entity: Entity,
+        table_row: TableRow,
+    ) -> Option<Self::Item<'w, 's>> {
+        let (pair, storage) = fetch.get(entity, table_row);
+        // SAFETY:
+        // - the pair is one of the entity's archetype, whose table is `storage.table`.
+        // - the query has read access to every pair of `R` on this entity.
+        let (value, cells) = unsafe { storage.get(pair) };
+        // SAFETY: the pairs of a relationship that has a size store values of it, the pairs of
+        // a zero-sized relationship may store anything, and the access is as above.
+        let value = unsafe {
+            Ref {
+                value: if size_of::<R>() == 0 {
+                    // The pair's column may be aligned for its target's component, not for `R`.
+                    NonNull::<R>::dangling().as_ref()
+                } else {
+                    value.deref::<R>()
+                },
+                ticks: ComponentTicksRef::from_tick_cells(
+                    cells,
+                    storage.last_run,
+                    storage.this_run,
+                ),
+            }
+        };
+        Some((pair.target, value))
+    }
+
+    fn iter_access(state: &Self::State) -> impl Iterator<Item = EcsAccessType<'_>> {
+        core::iter::once(EcsAccessType::Component(EcsAccessLevel::Read(
+            state.pairs.wildcard,
+        )))
+    }
+}
+
+// SAFETY:
+// `fetch` reads and writes the current pair of `R` on the current entity.
+// This is sound because `update_component_access` adds write access to `(R, *)`, which stands
+// for every pair of `R`, and panics when appropriate.
+// `update_component_access` adds a `With` filter for `(R, *)`.
+// This is sound because `matches_component_set` returns whether the set matches `(R, *)`.
+// The accesses of `PairMatch<&R, M>` are a subset of the accesses of `Self`.
+unsafe impl<'__w, R: Component<Mutability = Mutable>, M: PairMatchMode> WorldQuery
+    for PairMatch<&'__w mut R, M>
+{
+    pair_match_world_query!(|state, access| {
+        assert!(
+            !access.access().has_read(state.wildcard),
+            "PairMatch<&mut {}> conflicts with a previous access in this query. Mutable access must be unique.",
+            DebugName::type_name::<R>(),
+        );
+        access.add_write(state.wildcard);
+    });
+}
+
+// SAFETY: access of `PairMatch<&R, M>` is a subset of `PairMatch<&mut R, M>`
+unsafe impl<'__w, R: Component<Mutability = Mutable>, M: PairMatchMode> QueryData
+    for PairMatch<&'__w mut R, M>
+{
+    const IS_READ_ONLY: bool = false;
+    const IS_ARCHETYPAL: bool = true;
+    type ReadOnly = PairMatch<&'__w R, M>;
+    type Item<'w, 's> = (Entity, Mut<'w, R>);
+
+    fn shrink<'wlong: 'wshort, 'wshort, 's>(
+        item: Self::Item<'wlong, 's>,
+    ) -> Self::Item<'wshort, 's> {
+        item
+    }
+
+    #[inline]
+    unsafe fn fetch<'w, 's>(
+        _state: &'s Self::State,
+        fetch: &mut Self::Fetch<'w>,
+        entity: Entity,
+        table_row: TableRow,
+    ) -> Option<Self::Item<'w, 's>> {
+        let (pair, storage) = fetch.get(entity, table_row);
+        // SAFETY:
+        // - the pair is one of the entity's archetype, whose table is `storage.table`.
+        // - the query has write access to every pair of `R` on this entity, and the caller
+        //   ensures no other item for this entity is alive.
+        let (value, cells) = unsafe { storage.get(pair) };
+        // SAFETY: the pairs of a relationship that has a size store values of it, the pairs of
+        // a zero-sized relationship may store anything, and the access is as above.
+        let value = unsafe {
+            Mut {
+                value: if size_of::<R>() == 0 {
+                    // The pair's column may be aligned for its target's component, not for `R`.
+                    NonNull::<R>::dangling().as_mut()
+                } else {
+                    value.assert_unique().deref_mut::<R>()
+                },
+                ticks: ComponentTicksMut::from_tick_cells(
+                    cells,
+                    storage.last_run,
+                    storage.this_run,
+                ),
+            }
+        };
+        Some((pair.target, value))
+    }
+
+    fn iter_access(state: &Self::State) -> impl Iterator<Item = EcsAccessType<'_>> {
+        core::iter::once(EcsAccessType::Component(EcsAccessLevel::Write(
+            state.pairs.wildcard,
+        )))
+    }
+}
+
+/// Implements the marker traits of `PairMatch<$D, M>`.
+macro_rules! pair_match_traits {
+    ($($D:ty => [$($bounds:tt)*]),*) => {$(
+        // SAFETY: access is only on the current entity, and each entity is yielded once per
+        // match only by `QueryMatchIter`, which lends items unless the data is read-only.
+        unsafe impl<R: $($bounds)*, M: PairMatchMode> IterQueryData for PairMatch<$D, M> {}
+
+        // SAFETY: access is only on the current entity
+        unsafe impl<R: $($bounds)*, M: PairMatchMode> SingleEntityQueryData for PairMatch<$D, M> {}
+
+        impl<R: $($bounds)*, M: PairMatchMode> ReleaseStateQueryData for PairMatch<$D, M> {
+            fn release_state<'w>(item: Self::Item<'w, '_>) -> Self::Item<'w, 'static> {
+                item
+            }
+        }
+
+        impl<R: $($bounds)*, M: PairMatchMode> ArchetypeQueryData for PairMatch<$D, M> {}
+    )*};
+}
+
+pair_match_traits!(
+    Pair<R> => [Component],
+    &R => [Component],
+    &mut R => [Component<Mutability = Mutable>]
+);
+
+// SAFETY: access is read only
+unsafe impl<R: Component, M: PairMatchMode> ReadOnlyQueryData for PairMatch<Pair<R>, M> {}
+
+// SAFETY: access is read only
+unsafe impl<R: Component, M: PairMatchMode> ReadOnlyQueryData for PairMatch<&R, M> {}
+
+/// Query data that yields the id each wildcard match term of the query resolved to, for the
+/// current result: the general form of flecs's `it.ids`.
+///
+/// The ids are in term order: the terms of the query's data, then of its filter, then those
+/// added by [`QueryBuilder::match_pair`](crate::query::QueryBuilder::match_pair) and
+/// [`QueryBuilder::match_id`](crate::query::QueryBuilder::match_id), in call order. See
+/// [`QueryState::match_terms`](crate::query::QueryState::match_terms). An optional term that
+/// matched nothing reports its own wildcard.
+///
+/// Use it with [`Query::iter_matches`](crate::system::Query::iter_matches) to read terms that a
+/// typed query cannot name, such as `(*, T)`, `(*, *)` and `*`.
+///
+/// ```
+/// # use bevy_ecs::{component::WILDCARD, prelude::*, query::Matched};
+/// #[derive(Component)]
+/// struct Eats;
+///
+/// #[derive(Component)]
+/// struct Grows;
+///
+/// let mut world = World::new();
+/// let apples = world.spawn_empty().id();
+/// let e = world
+///     .spawn_empty()
+///     .insert_pair(apples, Eats)
+///     .insert_pair(apples, Grows)
+///     .id();
+///
+/// // `(*, apples)`
+/// let mut query = QueryBuilder::<(Entity, Matched)>::new(&mut world)
+///     .match_pair(WILDCARD, apples)
+///     .build();
+/// let eats = world.pair_id::<Eats>(apples);
+/// let grows = world.pair_id::<Grows>(apples);
+/// let mut pairs: Vec<_> = query.iter_matches(&world).map(|(_, ids)| ids[0].id).collect();
+/// pairs.sort();
+/// let mut expected = vec![eats, grows];
+/// expected.sort();
+/// assert_eq!(pairs, expected);
+/// ```
+pub struct Matched;
+
+// SAFETY:
+// `fetch` reads no component, and `update_component_access` adds no access or filter.
+unsafe impl WorldQuery for Matched {
+    type Fetch<'w> = MatchedIds;
+    type State = ();
+
+    fn shrink_fetch<'wlong: 'wshort, 'wshort>(fetch: Self::Fetch<'wlong>) -> Self::Fetch<'wshort> {
+        fetch
+    }
+
+    #[inline]
+    unsafe fn init_fetch<'w, 's>(
+        _world: UnsafeWorldCell<'w>,
+        _state: &'s Self::State,
+        _last_run: Tick,
+        _this_run: Tick,
+    ) -> Self::Fetch<'w> {
+        MatchedIds::EMPTY
+    }
+
+    // A query with match terms is never dense, and without them there is nothing to fetch.
+    const IS_DENSE: bool = true;
+
+    #[inline]
+    unsafe fn set_archetype<'w, 's>(
+        _fetch: &mut Self::Fetch<'w>,
+        _state: &'s Self::State,
+        _archetype_id: ArchetypeId,
+        _archetype: &'w Archetype,
+        _table_id: TableId,
+        _table: &'w Table,
+    ) {
+    }
+
+    #[inline]
+    unsafe fn set_table<'w, 's>(
+        _fetch: &mut Self::Fetch<'w>,
+        _state: &'s Self::State,
+        _table_id: TableId,
+        _table: &'w Table,
+    ) {
+    }
+
+    fn update_component_access(_state: &Self::State, _access: &mut FilteredAccess) {}
+
+    fn init_nested_access(
+        _state: &Self::State,
+        _component_access_set: &mut FilteredAccessSet,
+    ) -> Result<(), FilteredAccessSet> {
+        Ok(())
+    }
+
+    fn init_state(_world: &mut World) -> Self::State {}
+
+    fn get_state(_components: &Components) -> Option<Self::State> {
+        Some(())
+    }
+
+    fn matches_component_set(
+        _state: &Self::State,
+        _set_contains_id: &impl Fn(ComponentId) -> bool,
+    ) -> bool {
+        true
+    }
+
+    fn update_archetypes(_state: &mut Self::State, _world: UnsafeWorldCell) {}
+
+    #[inline]
+    unsafe fn set_match<'w>(
+        fetch: &mut Self::Fetch<'w>,
+        _state: &Self::State,
+        matched: &[MatchedId],
+    ) {
+        *fetch = MatchedIds::from_row(matched);
+    }
+}
+
+// SAFETY: `Self` is the same as `Self::ReadOnly`
+unsafe impl QueryData for Matched {
+    const IS_READ_ONLY: bool = true;
+    const IS_ARCHETYPAL: bool = true;
+    type ReadOnly = Self;
+    type Item<'w, 's> = MatchedIds;
+
+    fn shrink<'wlong: 'wshort, 'wshort, 's>(
+        item: Self::Item<'wlong, 's>,
+    ) -> Self::Item<'wshort, 's> {
+        item
+    }
+
+    #[inline(always)]
+    unsafe fn fetch<'w, 's>(
+        _state: &'s Self::State,
+        fetch: &mut Self::Fetch<'w>,
+        _entity: Entity,
+        _table_row: TableRow,
+    ) -> Option<Self::Item<'w, 's>> {
+        Some(*fetch)
+    }
+
+    fn iter_access(_state: &Self::State) -> impl Iterator<Item = EcsAccessType<'_>> {
+        core::iter::empty()
+    }
+}
+
+// SAFETY: access is read only and only on the current entity
+unsafe impl IterQueryData for Matched {}
+
+// SAFETY: access is read only
+unsafe impl ReadOnlyQueryData for Matched {}
+
+// SAFETY: access is only on the current entity
+unsafe impl SingleEntityQueryData for Matched {}
+
+impl ReleaseStateQueryData for Matched {
+    fn release_state<'w>(item: Self::Item<'w, '_>) -> Self::Item<'w, 'static> {
+        item
+    }
+}
+
+impl ArchetypeQueryData for Matched {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1521,5 +2193,264 @@ mod tests {
 
         let mut world = World::new();
         world.query::<(PairFirst<&mut Likes, Begin>, PairFirst<&mut Likes, End>)>();
+    }
+
+    #[derive(Component, Debug, PartialEq, Eq, Clone, Copy)]
+    struct Hunger(u32);
+
+    /// Spawns an entity that eats apples and pears, and one that eats bob, with a `Hunger`.
+    fn diets(world: &mut World) -> ([Entity; 3], [Entity; 2]) {
+        let [apples, pears, bob] = [(); 3].map(|()| world.spawn_empty().id());
+        let e = world
+            .spawn(Hunger(10))
+            .insert_pair(apples, Likes(1))
+            .insert_pair(pears, Likes(2))
+            .id();
+        let f = world.spawn(Hunger(20)).insert_pair(bob, Likes(3)).id();
+        ([apples, pears, bob], [e, f])
+    }
+
+    #[test]
+    fn iter_matches_yields_an_item_per_pair() {
+        let mut world = World::new();
+        let ([apples, pears, bob], [e, f]) = diets(&mut world);
+
+        let mut query = world.query::<(Entity, PairMatch<Pair<Likes>>)>();
+        let mut items: Vec<(Entity, Entity)> = query
+            .iter_matches(&world)
+            .map(|(entity, pair)| (entity, pair.target))
+            .collect();
+        items.sort();
+        let mut expected = vec![(e, apples), (e, pears), (f, bob)];
+        expected.sort();
+        assert_eq!(items, expected);
+        assert_eq!(query.iter_matches(&world).size_hint(), (3, Some(3)));
+
+        // Plain iteration and `get` yield each entity once, with its first pair.
+        let items: Vec<(Entity, MatchedPair)> = query.iter(&world).collect();
+        assert_eq!(items.len(), 2);
+        let likes = world.components().component_id::<Likes>().unwrap();
+        for (_, pair) in &items {
+            assert_eq!(pair.relationship, likes);
+        }
+        assert_eq!(query.get(&world, f).unwrap().1.target, bob);
+        let (_, pair) = query.get(&world, e).unwrap();
+        let expected_first = [apples, pears]
+            .map(|t| world.components().pair_id(likes, t).unwrap())
+            .into_iter()
+            .min()
+            .unwrap();
+        assert_eq!(pair.id, expected_first);
+        assert_eq!(
+            items.iter().find(|(entity, _)| *entity == e).unwrap().1,
+            pair
+        );
+    }
+
+    #[test]
+    fn the_goal_scenario() {
+        let mut world = World::new();
+        let eats = world.register_component::<Eats>();
+        world.register_component::<A>();
+        let [apples, pears, bob] = [(); 3].map(|()| world.spawn_empty().id());
+        let e = world
+            .spawn_empty()
+            .insert_pair(apples, Eats)
+            .insert_pair(pears, Eats)
+            .insert_pair(bob, Likes(1))
+            .id();
+
+        let mut query = world.query::<(Entity, PairMatch<Pair<Eats>>)>();
+        let foods: Vec<Entity> = query
+            .iter_matches(&world)
+            .map(|(entity, pair)| {
+                assert_eq!(entity, e);
+                assert_eq!(pair.relationship, eats);
+                pair.target
+            })
+            .collect();
+        assert_eq!(foods, [apples, pears]);
+        assert_eq!(query.iter(&world).count(), 1);
+
+        let mut query = world.query::<PairMatch<Pair<Eats>, First>>();
+        assert_eq!(query.iter_matches(&world).count(), 1);
+        assert_eq!(query.iter_matches(&world).next().unwrap().target, apples);
+    }
+
+    #[test]
+    fn iter_matches_mut_writes_each_pair() {
+        let mut world = World::new();
+        let ([apples, pears, bob], [e, f]) = diets(&mut world);
+        let mut query = world.query::<(&mut Hunger, PairMatch<&mut Likes>)>();
+        let mut iter = query.iter_matches_mut(&mut world);
+        let mut count = 0;
+        while let Some((mut hunger, (_target, mut likes))) = iter.fetch_next() {
+            hunger.0 -= likes.0;
+            likes.0 *= 10;
+            count += 1;
+        }
+        assert_eq!(count, 3);
+        assert_eq!(world.get::<Hunger>(e), Some(&Hunger(7)));
+        assert_eq!(world.get::<Hunger>(f), Some(&Hunger(17)));
+        assert_eq!(world.entity(e).get_pair::<Likes>(apples), Some(&Likes(10)));
+        assert_eq!(world.entity(e).get_pair::<Likes>(pears), Some(&Likes(20)));
+        assert_eq!(world.entity(f).get_pair::<Likes>(bob), Some(&Likes(30)));
+
+        let mut query = world.query::<PairMatch<&Likes>>();
+        let mut values: Vec<u32> = query.iter_matches(&world).map(|(_, v)| v.0).collect();
+        values.sort();
+        assert_eq!(values, vec![10, 20, 30]);
+    }
+
+    #[test]
+    fn pair_match_reads_sparse_set_and_zero_sized_pairs() {
+        let mut world = World::new();
+        let [t1, t2] = [(); 2].map(|()| world.spawn_empty().id());
+        let apples = world.register_component::<Apples>().entity();
+        world
+            .spawn_empty()
+            .insert_pair(t1, Owes(1))
+            .insert_pair(t2, Owes(2))
+            .insert_pair(t1, Eats)
+            .insert_pair_second::<Eats, Apples>(Apples(3));
+        let mut query = world.query::<PairMatch<&Owes>>();
+        let mut owed: Vec<(Entity, u32)> =
+            query.iter_matches(&world).map(|(t, v)| (t, v.0)).collect();
+        owed.sort();
+        let mut expected = vec![(t1, 1), (t2, 2)];
+        expected.sort();
+        assert_eq!(owed, expected);
+
+        // A zero-sized relationship is read for every pair, whatever it stores.
+        let mut query = world.query::<PairMatch<&Eats>>();
+        let mut targets: Vec<Entity> = query.iter_matches(&world).map(|(t, _)| t).collect();
+        targets.sort();
+        let mut expected = vec![t1, apples];
+        expected.sort();
+        assert_eq!(targets, expected);
+    }
+
+    #[test]
+    fn two_pair_match_terms_give_the_product() {
+        let mut world = World::new();
+        let [a, b, c] = [(); 3].map(|()| world.spawn_empty().id());
+        world
+            .spawn_empty()
+            .insert_pair(a, Likes(1))
+            .insert_pair(b, Likes(2))
+            .insert_pair(a, Eats)
+            .insert_pair(b, Eats)
+            .insert_pair(c, Eats);
+        let mut query = world.query::<(PairMatch<&Likes>, PairMatch<Pair<Eats>>)>();
+        let items: Vec<(u32, Entity)> = query
+            .iter_matches(&world)
+            .map(|((_, likes), eats)| (likes.0, eats.target))
+            .collect();
+        assert_eq!(items, vec![(1, a), (1, b), (1, c), (2, a), (2, b), (2, c)]);
+    }
+
+    #[test]
+    fn optional_pair_match() {
+        let mut world = World::new();
+        let t = world.spawn_empty().id();
+        let with = world.spawn(A).insert_pair(t, Likes(1)).id();
+        let without = world.spawn(A).id();
+        let mut query =
+            world.query_filtered::<(Entity, Option<PairMatch<&Likes>>, Matched), With<A>>();
+        assert!(query.match_terms()[0].optional);
+        let wildcard = query.match_terms()[0].id;
+        let mut items: Vec<(Entity, Option<u32>, ComponentId)> = query
+            .iter_matches(&world)
+            .map(|(e, likes, matched)| (e, likes.map(|(_, l)| l.0), matched[0].id))
+            .collect();
+        items.sort();
+        let mut expected = vec![
+            (with, Some(1), world.pair_id::<Likes>(t)),
+            (without, None, wildcard),
+        ];
+        expected.sort();
+        assert_eq!(items, expected);
+        assert_eq!(query.iter(&world).count(), 2);
+    }
+
+    #[test]
+    fn pair_match_in_a_system_sees_new_archetypes() {
+        let mut world = World::new();
+        let system = world.register_system(|query: Query<PairMatch<&Likes>>| {
+            let mut values: Vec<u32> = query.iter_matches().map(|(_, l)| l.0).collect();
+            values.sort();
+            values
+        });
+        assert_eq!(world.run_system(system).unwrap(), Vec::<u32>::new());
+        let [t1, t2] = [(); 2].map(|()| world.spawn_empty().id());
+        world.spawn_empty().insert_pair(t1, Likes(1));
+        world
+            .spawn(A)
+            .insert_pair(t1, Likes(2))
+            .insert_pair(t2, Likes(3));
+        assert_eq!(world.run_system(system).unwrap(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn iter_matches_without_terms_is_iter() {
+        let mut world = World::new();
+        world.spawn(A);
+        world.spawn((A, Likes(1)));
+        let mut query = world.query::<Entity>();
+        let mut matches: Vec<Entity> = query.iter_matches(&world).collect();
+        let mut all: Vec<Entity> = query.iter(&world).collect();
+        matches.sort();
+        all.sort();
+        assert_eq!(matches, all);
+    }
+
+    #[test]
+    fn pair_match_access() {
+        let mut world = World::new();
+        let ids = world.query::<PairMatch<Pair<Likes>>>();
+        let read = world.query::<PairMatch<&Likes>>();
+        let write = world.query::<PairMatch<&mut Likes>>();
+        let pairs = world.query::<Pairs<&Likes>>();
+        let likes = world.component_id::<Likes>().unwrap();
+        let wildcard = world.components().relationship_wildcard(likes).unwrap();
+        assert!(!ids.component_access().access().has_read(wildcard));
+        assert!(read.component_access().access().has_read(wildcard));
+        assert!(write.component_access().access().has_write(wildcard));
+        assert!(!write
+            .component_access()
+            .access()
+            .is_compatible(pairs.component_access().access()));
+        assert!(ids
+            .component_access()
+            .access()
+            .is_compatible(write.component_access().access()));
+    }
+
+    #[test]
+    #[should_panic(expected = "conflicts with a previous access")]
+    fn conflicting_pair_match_access_panics() {
+        let mut world = World::new();
+        world.query::<(PairMatch<&mut Likes>, PairMatch<&Likes>)>();
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot be transmuted or joined yet")]
+    fn transmuting_a_query_with_match_terms_panics() {
+        let mut world = World::new();
+        let mut query = world.query::<(Entity, PairMatch<Pair<Likes>>)>();
+        query.query(&world).transmute_lens::<Entity>();
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot be transmuted or joined yet")]
+    fn transmuting_into_a_query_with_match_terms_panics() {
+        let mut world = World::new();
+        world.register_component::<Likes>();
+        let t = world.spawn_empty().id();
+        world.spawn_empty().insert_pair(t, Likes(1));
+        let mut query = world.query::<(Entity, Pairs<&Likes>)>();
+        query
+            .query(&world)
+            .transmute_lens::<(Entity, PairMatch<&Likes>)>();
     }
 }

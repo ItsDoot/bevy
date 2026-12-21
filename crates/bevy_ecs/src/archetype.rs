@@ -23,7 +23,7 @@ use crate::{
     bundle::BundleId,
     component::{
         ComponentId, ComponentKind, Components, DenseComponentMap, ImmutableDenseComponentMap,
-        RequiredComponentConstructor, StorageType,
+        RequiredComponentConstructor, StorageType, WILDCARD, WILDCARD_PAIR,
     },
     entity::{Entity, EntityLocation},
     event::{Event, EventKey},
@@ -405,8 +405,8 @@ pub struct Archetype {
     edges: Edges,
     entities: Vec<ArchetypeEntity>,
     components: ImmutableDenseComponentMap<ArchetypeComponentInfo>,
-    /// For each wildcard `(R, *)` and `(*, T)` that the archetype's pairs match, the pairs it
-    /// matches, in the order of [`Archetype::components`].
+    /// For each wildcard `(R, *)`, `(*, T)` and `(*, *)` that the archetype's pairs match, the
+    /// pairs it matches, in the order of [`Archetype::components`].
     wildcards: ImmutableDenseComponentMap<WildcardPairs>,
     pub(crate) flags: ArchetypeFlags,
 }
@@ -447,6 +447,7 @@ impl Archetype {
         let mut flags = ArchetypeFlags::empty();
         let mut archetype_components = DenseComponentMap::with_capacity(min_table + min_sparse);
         let mut wildcards: Vec<(ComponentId, Vec<ArchetypePair>)> = Vec::new();
+        let mut all_pairs = Vec::new();
         let table_components = table_components.map(|id| (id, StorageType::Table));
         let sparse_set_components = sparse_set_components.map(|id| (id, StorageType::SparseSet));
         let mut next_column = 0;
@@ -475,6 +476,7 @@ impl Archetype {
                     target,
                     column: column.map(|column| column as u32),
                 };
+                all_pairs.push(pair);
                 // Registering a pair registers both of its wildcards.
                 let matched = [
                     components.relationship_wildcard(relationship),
@@ -491,6 +493,21 @@ impl Archetype {
                 .entry(component_id)
                 .or_default()
                 .insert(id, ArchetypeRecord { column, count: 1 });
+        }
+
+        // `*` matches every component, and `(*, *)` every pair, as in flecs.
+        let component_count = archetype_components.len();
+        if component_count > 0 {
+            component_index.entry(WILDCARD).or_default().insert(
+                id,
+                ArchetypeRecord {
+                    column: None,
+                    count: component_count as u16,
+                },
+            );
+        }
+        if !all_pairs.is_empty() {
+            wildcards.push((WILDCARD_PAIR, all_pairs));
         }
 
         let mut archetype_wildcards = DenseComponentMap::with_capacity(wildcards.len());
@@ -741,22 +758,25 @@ impl Archetype {
     }
 
     /// Checks if the archetype contains a component, or a pair that matches the wildcard
-    /// `(R, *)` or `(*, T)`.
+    /// `(R, *)`, `(*, T)` or `(*, *)`. [`WILDCARD`] matches every archetype that has a
+    /// component.
     #[inline]
     pub fn matches_id(&self, id: ComponentId) -> bool {
-        self.components.contains(id) || self.wildcards.contains(id)
+        self.components.contains(id)
+            || self.wildcards.contains(id)
+            || (id == WILDCARD && self.components.len() > 0)
     }
 
-    /// Returns the pairs of the archetype that match the wildcard `(R, *)` or `(*, T)`, in the
-    /// order of [`Archetype::components`]. Returns an empty slice if no pair matches, or if
-    /// `wildcard` is not a wildcard.
+    /// Returns the pairs of the archetype that match the wildcard `(R, *)`, `(*, T)` or
+    /// `(*, *)`, in the order of [`Archetype::components`]. Returns an empty slice if no pair
+    /// matches, or if `wildcard` is not one of these wildcards.
     #[inline]
     pub fn wildcard_pairs(&self, wildcard: ComponentId) -> &[ComponentId] {
         self.wildcards.get(wildcard).map_or(&[], |pairs| &pairs.ids)
     }
 
-    /// Returns the pairs of the archetype that match the wildcard `(R, *)` or `(*, T)`, like
-    /// [`Archetype::wildcard_pairs`], with their parts and storage.
+    /// Returns the pairs of the archetype that match the wildcard `(R, *)`, `(*, T)` or
+    /// `(*, *)`, like [`Archetype::wildcard_pairs`], with their parts and storage.
     #[inline]
     pub fn wildcard_pair_records(&self, wildcard: ComponentId) -> &[ArchetypePair] {
         self.wildcards
@@ -764,10 +784,18 @@ impl Archetype {
             .map_or(&[], |pairs| &pairs.pairs)
     }
 
-    /// Returns the wildcards that the archetype's pairs match.
+    /// Returns the wildcards that the archetype's pairs match, including [`WILDCARD_PAIR`] if
+    /// it has a pair. [`WILDCARD`], which every non-empty archetype matches, is not included.
     #[inline]
     pub fn wildcards(&self) -> &[ComponentId] {
         self.wildcards.indices()
+    }
+
+    /// Returns every pair of the archetype, with its parts and storage, in the order of
+    /// [`Archetype::components`].
+    #[inline]
+    pub fn pairs(&self) -> &[ArchetypePair] {
+        self.wildcard_pair_records(WILDCARD_PAIR)
     }
 
     /// Gets the type of storage where a component in the archetype can be found.

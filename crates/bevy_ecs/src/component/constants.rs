@@ -44,3 +44,11 @@ pub const NAME: ComponentId = ComponentId::from_low_index(9);
 /// [`ComponentId`] of the [`Wildcard`](crate::component::Wildcard) component, which stands for
 /// any relationship or any target in a pair.
 pub const WILDCARD: ComponentId = ComponentId::from_low_index(10);
+/// [`ComponentId`] of the wildcard pair `(*, *)`, which matches every pair.
+///
+/// It is the pair `(WILDCARD, WILDCARD.entity())`. Like the other wildcards, it is never stored
+/// on an entity.
+pub const WILDCARD_PAIR: ComponentId = ComponentId::from_low_index(11);
+/// [`ComponentId`] of the [`Any`](crate::component::Any) component, written `_`, which stands for
+/// any relationship or any target in a query term that returns at most one result.
+pub const ANY: ComponentId = ComponentId::from_low_index(12);

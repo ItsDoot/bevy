@@ -19,7 +19,9 @@ pub use info::*;
 pub use map::ComponentMap;
 pub(crate) use map::{DenseComponentMap, ImmutableDenseComponentMap};
 pub(crate) use pair::{assert_target_can_despawn, despawn_target_pairs, PairPart};
-pub use pair::{ComponentKind, Exclusive, OnDespawnTarget, PairIsTag, PairOf, PairType, Wildcard};
+pub use pair::{
+    Any, ComponentKind, Exclusive, OnDespawnTarget, PairIsTag, PairOf, PairType, Wildcard,
+};
 pub use register::*;
 pub use required::*;
 

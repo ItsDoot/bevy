@@ -16,12 +16,12 @@ use crate::{
     lifecycle::RemovedComponentMessages,
     observer::Observers,
     prelude::Component,
-    query::{QueryAccessError, ReleaseStateQueryData, SingleEntityQueryData},
+    query::{first_match_row, QueryAccessError, ReleaseStateQueryData, SingleEntityQueryData},
     resource::{Resource, IS_RESOURCE},
     storage::{ComponentSparseSet, Storages, Table},
     system::Commands,
 };
-use alloc::boxed::Box;
+use alloc::{boxed::Box, vec::Vec};
 use bevy_platform::sync::atomic::Ordering;
 use bevy_ptr::Ptr;
 use core::{any::TypeId, cell::UnsafeCell, fmt::Debug, marker::PhantomData, ptr::NonNull};
@@ -1091,10 +1091,12 @@ impl<'w> UnsafeEntityCell<'w> {
         &self,
     ) -> Result<Q::Item<'w, 'static>, QueryAccessError> {
         // SAFETY: World is only used to access query data and initialize query state
-        let state = unsafe {
+        let mut state = unsafe {
             let world = self.world().world();
             Q::get_state(world.components()).ok_or(QueryAccessError::ComponentNotRegistered)?
         };
+        let mut match_terms = Vec::new();
+        Q::init_match_terms(&mut state, &mut match_terms);
         let location = self.location();
         // SAFETY: Location is guaranteed to exist
         let archetype = unsafe {
@@ -1126,6 +1128,15 @@ impl<'w> UnsafeEntityCell<'w> {
                     location.table_id,
                     table,
                 );
+            }
+            if !match_terms.is_empty() {
+                // Each wildcard term resolves to its first match, as in a query.
+                let Some(row) = first_match_row(archetype, &match_terms) else {
+                    return Err(QueryAccessError::EntityDoesNotMatch);
+                };
+                // SAFETY: `set_archetype` was called above, and `row` is the archetype's first
+                // row for the terms `state` recorded.
+                unsafe { Q::set_match(&mut fetch, &state, &row) };
             }
             // SAFETY: Called after set_archetype above. Entity and location are guaranteed to exist.
             let item = unsafe { Q::fetch(&state, &mut fetch, self.id(), location.table_row) };

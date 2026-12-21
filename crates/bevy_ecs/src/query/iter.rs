@@ -336,9 +336,8 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
         let table_id = archetype.table_id();
         let table = self.tables.get(table_id).unwrap_unchecked();
 
-        F::set_archetype(
+        self.query_state.set_archetype_filter(
             &mut self.cursor.filter,
-            &self.query_state.filter_state,
             archetype_id,
             archetype,
             table_id,
@@ -351,9 +350,8 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
             return accum;
         }
 
-        D::set_archetype(
+        self.query_state.set_archetype_fetch(
             &mut self.cursor.fetch,
-            &self.query_state.fetch_state,
             archetype_id,
             archetype,
             table_id,
@@ -428,9 +426,8 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
             "archetype and its table must have the same length. "
         );
 
-        F::set_archetype(
+        self.query_state.set_archetype_filter(
             &mut self.cursor.filter,
-            &self.query_state.filter_state,
             archetype_id,
             archetype,
             table_id,
@@ -443,9 +440,8 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
             return accum;
         }
 
-        D::set_archetype(
+        self.query_state.set_archetype_fetch(
             &mut self.cursor.fetch,
-            &self.query_state.fetch_state,
             archetype_id,
             archetype,
             table_id,
@@ -1429,9 +1425,8 @@ where
         // SAFETY: `archetype` is from the world that `fetch` was created for,
         // `fetch_state` is the state that `fetch` was initialized with
         unsafe {
-            D::set_archetype(
+            self.query_state.set_archetype_fetch(
                 &mut self.fetch,
-                &self.query_state.fetch_state,
                 location.archetype_id,
                 archetype,
                 location.table_id,
@@ -1614,9 +1609,8 @@ impl<'w, 's, D: QueryData, F: QueryFilter, I: Iterator<Item: EntityEquivalent>>
         // SAFETY: `archetype` is from the world that `fetch/filter` were created for,
         // `fetch_state`/`filter_state` are the states that `fetch/filter` were initialized with
         unsafe {
-            D::set_archetype(
+            query_state.set_archetype_fetch(
                 fetch,
-                &query_state.fetch_state,
                 location.archetype_id,
                 archetype,
                 location.table_id,
@@ -1626,9 +1620,8 @@ impl<'w, 's, D: QueryData, F: QueryFilter, I: Iterator<Item: EntityEquivalent>>
         // SAFETY: `table` is from the world that `fetch/filter` were created for,
         // `fetch_state`/`filter_state` are the states that `fetch/filter` were initialized with
         unsafe {
-            F::set_archetype(
+            query_state.set_archetype_filter(
                 filter,
-                &query_state.filter_state,
                 location.archetype_id,
                 archetype,
                 location.table_id,
@@ -2704,9 +2697,8 @@ impl<
         // SAFETY: `archetype` is from the world that `fetch` was created for,
         // `fetch_state` is the state that `fetch` was initialized with
         unsafe {
-            D::set_archetype(
+            self.query_state.set_archetype_fetch(
                 &mut self.fetch,
-                &self.query_state.fetch_state,
                 location.archetype_id,
                 archetype,
                 location.table_id,
@@ -3335,9 +3327,8 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
             // SAFETY: `archetype` and `tables` are from the world that `filter` was created for.
             // `filter_state` is the state that `filter` was initialized with.
             unsafe {
-                F::set_archetype(
+                query_state.set_archetype_filter(
                     &mut self.filter,
-                    &query_state.filter_state,
                     archetype_id,
                     archetype,
                     table_id,
@@ -3355,9 +3346,8 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
             // SAFETY: `archetype` and `tables` are from the world that `fetch` was created for,
             // `fetch_state` is the state that `fetch` was initialized with.
             unsafe {
-                D::set_archetype(
+                query_state.set_archetype_fetch(
                     &mut self.fetch,
-                    &query_state.fetch_state,
                     archetype_id,
                     archetype,
                     table_id,
@@ -3466,6 +3456,308 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
                 return Some(item);
             }
         }
+    }
+}
+
+/// An iterator over a query's results with one item per entity and wildcard match.
+///
+/// A query term such as [`PairMatch<Pair<R>>`](crate::query::PairMatch) can match several ids
+/// of one entity. This iterator yields one item for each combination of the terms' matches
+/// (see [`QueryState::match_terms`]), for each entity: for each matched archetype, for each
+/// combination, every entity of the archetype. A query without match terms yields one item per
+/// entity, as [`QueryIter`] does.
+///
+/// It is created by [`Query::iter_matches`](crate::system::Query::iter_matches) and
+/// [`Query::iter_matches_mut`](crate::system::Query::iter_matches_mut). With mutable data an
+/// entity can be yielded more than once, so only [`fetch_next`](Self::fetch_next), which keeps
+/// one item alive at a time, is available. With read-only data it is an [`Iterator`].
+pub struct QueryMatchIter<'w, 's, D: QueryData, F: QueryFilter> {
+    tables: &'w Tables,
+    archetypes: &'w Archetypes,
+    query_state: &'s QueryState<D, F>,
+    storage_id_iter: core::slice::Iter<'s, StorageId>,
+    fetch: D::Fetch<'w>,
+    filter: F::Fetch<'w>,
+    /// The entities of the current table, if the query is dense.
+    table_entities: &'w [Entity],
+    /// The entities of the current archetype, if the query is not dense.
+    archetype_entities: &'w [ArchetypeEntity],
+    /// The rows of the current storage that are not started yet.
+    rows: Range<u32>,
+    current_len: u32,
+    current_row: u32,
+}
+
+impl<'w, 's, D: QueryData, F: QueryFilter> QueryMatchIter<'w, 's, D, F> {
+    /// # Safety
+    /// - `world` must have permission to access any of the components registered in `query_state`.
+    /// - `world` must be the same one used to initialize `query_state`.
+    pub(crate) unsafe fn new(
+        world: UnsafeWorldCell<'w>,
+        query_state: &'s QueryState<D, F>,
+        last_run: Tick,
+        this_run: Tick,
+    ) -> Self {
+        debug_assert!(
+            !query_state.is_dense || query_state.matches.is_empty(),
+            "queries with match terms are not dense"
+        );
+        QueryMatchIter {
+            // SAFETY: We only access table data that has been registered in `query_state`.
+            tables: unsafe { &world.storages().tables },
+            archetypes: world.archetypes(),
+            query_state,
+            storage_id_iter: query_state.matched_storage_ids.iter(),
+            // SAFETY: The invariants are upheld by the caller.
+            fetch: unsafe { D::init_fetch(world, &query_state.fetch_state, last_run, this_run) },
+            // SAFETY: The invariants are upheld by the caller.
+            filter: unsafe { F::init_fetch(world, &query_state.filter_state, last_run, this_run) },
+            table_entities: &[],
+            archetype_entities: &[],
+            rows: 0..0,
+            current_len: 0,
+            current_row: 0,
+        }
+    }
+
+    /// Starts the next row of the current storage. Returns `false` if none is left.
+    ///
+    /// # Safety
+    /// `set_archetype` or `set_table` must have been called with the current storage.
+    #[inline]
+    unsafe fn next_row(&mut self) -> bool {
+        let Some(row) = self.rows.next() else {
+            return false;
+        };
+        let query_state = self.query_state;
+        if !query_state.matches.is_empty() {
+            let matched = query_state.matches.row(row);
+            // SAFETY: `set_archetype` was called with the current archetype, and `matched` is
+            // one of its rows.
+            unsafe {
+                D::set_match(&mut self.fetch, &query_state.fetch_state, matched);
+                F::set_match(&mut self.filter, &query_state.filter_state, matched);
+            }
+        }
+        self.current_row = 0;
+        true
+    }
+
+    /// Moves to the next storage that passes the filter, and starts its first row. Returns
+    /// `None` when no storage is left.
+    #[inline]
+    fn next_storage(&mut self) -> Option<()> {
+        let query_state = self.query_state;
+        loop {
+            let storage = *self.storage_id_iter.next()?;
+            if query_state.is_dense {
+                // SAFETY: `is_dense` says which id `storage_id_iter` holds.
+                let table_id = unsafe { storage.table_id };
+                // SAFETY: matched tables exist.
+                let table = unsafe { self.tables.get(table_id).unwrap_unchecked() };
+                if table.is_empty() {
+                    continue;
+                }
+                // SAFETY: `table` is from the world that `filter` and `fetch` were created for,
+                // with these states.
+                unsafe {
+                    F::set_table(&mut self.filter, &query_state.filter_state, table_id, table);
+                    if !F::filter_table(&query_state.filter_state, &mut self.filter) {
+                        continue;
+                    }
+                    D::set_table(&mut self.fetch, &query_state.fetch_state, table_id, table);
+                }
+                self.table_entities = table.entities();
+                self.current_len = table.entity_count();
+                // A dense query has no match terms, so each table is one row.
+                self.rows = 0..1;
+            } else {
+                // SAFETY: `is_dense` says which id `storage_id_iter` holds.
+                let archetype_id = unsafe { storage.archetype_id };
+                // SAFETY: matched archetypes exist.
+                let archetype = unsafe { self.archetypes.get(archetype_id).unwrap_unchecked() };
+                if archetype.is_empty() {
+                    continue;
+                }
+                let table_id = archetype.table_id();
+                // SAFETY: the archetype's table exists.
+                let table = unsafe { self.tables.get(table_id).unwrap_unchecked() };
+                // SAFETY: `archetype` and `table` are from the world that `filter` and `fetch`
+                // were created for, with these states.
+                unsafe {
+                    F::set_archetype(
+                        &mut self.filter,
+                        &query_state.filter_state,
+                        archetype_id,
+                        archetype,
+                        table_id,
+                        table,
+                    );
+                    if !F::filter_table(&query_state.filter_state, &mut self.filter) {
+                        continue;
+                    }
+                    D::set_archetype(
+                        &mut self.fetch,
+                        &query_state.fetch_state,
+                        archetype_id,
+                        archetype,
+                        table_id,
+                        table,
+                    );
+                }
+                self.archetype_entities = archetype.entities();
+                self.current_len = archetype.len();
+                self.rows = if query_state.matches.is_empty() {
+                    0..1
+                } else {
+                    query_state.matches.rows(archetype_id)
+                };
+            }
+            // SAFETY: `set_archetype` or `set_table` was called above.
+            if unsafe { self.next_row() } {
+                return Some(());
+            }
+        }
+    }
+
+    /// # Safety
+    /// If `D` is not read-only, no other item may be alive.
+    #[inline]
+    unsafe fn next_item(&mut self) -> Option<D::Item<'w, 's>> {
+        let query_state = self.query_state;
+        loop {
+            if self.current_row == self.current_len {
+                // SAFETY: the current storage was set, or `rows` is empty.
+                if !unsafe { self.next_row() } {
+                    self.next_storage()?;
+                }
+                continue;
+            }
+            let (entity, table_row) = if query_state.is_dense {
+                // SAFETY: `current_row` is in range of the current table.
+                let entity =
+                    unsafe { *self.table_entities.get_unchecked(self.current_row as usize) };
+                // SAFETY: The row is less than the u32 len, so it must not be max.
+                (entity, unsafe {
+                    TableRow::new(NonMaxU32::new_unchecked(self.current_row))
+                })
+            } else {
+                // SAFETY: `current_row` is in range of the current archetype.
+                let entity = unsafe {
+                    self.archetype_entities
+                        .get_unchecked(self.current_row as usize)
+                };
+                (entity.id(), entity.table_row())
+            };
+            self.current_row += 1;
+            // SAFETY: the storage and row were set, and the entity is in the storage.
+            if !unsafe {
+                F::filter_fetch(
+                    &query_state.filter_state,
+                    &mut self.filter,
+                    entity,
+                    table_row,
+                )
+            } {
+                continue;
+            }
+            let item =
+                // SAFETY:
+                // - the storage and row were set, and the entity is in the storage.
+                // - the caller ensures no conflicting item is alive.
+                unsafe { D::fetch(&query_state.fetch_state, &mut self.fetch, entity, table_row) };
+            if let Some(item) = item {
+                return Some(item);
+            }
+        }
+    }
+
+    /// Gets the next result from the query.
+    ///
+    /// With mutable data this is the only way to read the results: an entity is yielded once
+    /// per match, so two of its items must not be alive at once.
+    ///
+    /// ```
+    /// # use bevy_ecs::{prelude::*, query::{Pair, PairMatch}};
+    /// #[derive(Component)]
+    /// struct Eats(u32);
+    ///
+    /// #[derive(Component)]
+    /// struct Hunger(u32);
+    ///
+    /// let mut world = World::new();
+    /// let [apples, pears] = [(); 2].map(|_| world.spawn_empty().id());
+    /// let e = world
+    ///     .spawn(Hunger(10))
+    ///     .insert_pair(apples, Eats(2))
+    ///     .insert_pair(pears, Eats(3))
+    ///     .id();
+    ///
+    /// let mut query = world.query::<(&mut Hunger, PairMatch<&Eats>)>();
+    /// let mut iter = query.iter_matches_mut(&mut world);
+    /// while let Some((mut hunger, (_food, eats))) = iter.fetch_next() {
+    ///     hunger.0 -= eats.0;
+    /// }
+    /// assert_eq!(world.get::<Hunger>(e).unwrap().0, 5);
+    /// ```
+    pub fn fetch_next(&mut self) -> Option<D::Item<'_, 's>> {
+        // SAFETY: `self` is mutably borrowed, so no other item is alive.
+        unsafe { self.next_item().map(D::shrink) }
+    }
+
+    /// The number of items left, at most, and exactly if the query is archetypal.
+    fn max_remaining(&self) -> usize {
+        let in_current_row = (self.current_len - self.current_row) as usize;
+        let in_current_storage = self.rows.len() * self.current_len as usize;
+        let in_other_storages: usize = self
+            .storage_id_iter
+            .clone()
+            .map(|storage| {
+                if self.query_state.is_dense {
+                    // SAFETY: `is_dense` says which id `storage_id_iter` holds.
+                    self.tables[unsafe { storage.table_id }].entity_count() as usize
+                } else {
+                    // SAFETY: `is_dense` says which id `storage_id_iter` holds.
+                    let archetype_id = unsafe { storage.archetype_id };
+                    let rows = if self.query_state.matches.is_empty() {
+                        1
+                    } else {
+                        self.query_state.matches.rows(archetype_id).len()
+                    };
+                    self.archetypes[archetype_id].len() as usize * rows
+                }
+            })
+            .sum();
+        in_current_row + in_current_storage + in_other_storages
+    }
+}
+
+impl<'w, 's, D: ReadOnlyQueryData, F: QueryFilter> Iterator for QueryMatchIter<'w, 's, D, F> {
+    type Item = D::Item<'w, 's>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        // SAFETY: `D` is read-only.
+        unsafe { self.next_item() }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let max = self.max_remaining();
+        let min = if D::IS_ARCHETYPAL && F::IS_ARCHETYPAL {
+            max
+        } else {
+            0
+        };
+        (min, Some(max))
+    }
+}
+
+// `next_item` returns `None` once every storage is visited.
+impl<'w, 's, D: ReadOnlyQueryData, F: QueryFilter> FusedIterator for QueryMatchIter<'w, 's, D, F> {}
+
+impl<'w, 's, D: QueryData, F: QueryFilter> Debug for QueryMatchIter<'w, 's, D, F> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QueryMatchIter").finish()
     }
 }
 

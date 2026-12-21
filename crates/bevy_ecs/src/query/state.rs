@@ -7,10 +7,11 @@ use crate::{
     prelude::FromWorld,
     query::{
         ArchetypeFilter, ContiguousQueryData, FilteredAccess, FilteredAccessSet, IterQueryData,
-        QueryCombinationIter, QueryContiguousIter, QueryContiguousParIter, QueryIter,
-        QueryNotDenseError, QueryParIter, SingleEntityQueryData, WorldQuery,
+        MatchCache, MatchTerm, QueryCombinationIter, QueryContiguousIter, QueryContiguousParIter,
+        QueryIter, QueryMatchIter, QueryNotDenseError, QueryParIter, SingleEntityQueryData,
+        WorldQuery,
     },
-    storage::TableId,
+    storage::{Table, TableId},
     system::Query,
     world::{unsafe_world_cell::UnsafeWorldCell, DeferredWorld, World, WorldId},
 };
@@ -104,6 +105,8 @@ pub struct QueryState<D: QueryData, F: QueryFilter = ()> {
     pub(super) is_dense: bool,
     pub(crate) fetch_state: D::State,
     pub(crate) filter_state: F::State,
+    /// The wildcard match terms of `D`, `F` and the builder, and each matched archetype's rows.
+    pub(crate) matches: MatchCache,
     #[cfg(feature = "trace")]
     par_iter_span: Span,
 }
@@ -144,6 +147,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             is_dense,
             fetch_state,
             filter_state,
+            matches,
             #[cfg(feature = "trace")]
             par_iter_span,
         } = self;
@@ -159,6 +163,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             is_dense,
             fetch_state,
             filter_state,
+            matches,
             #[cfg(feature = "trace")]
             par_iter_span,
         }
@@ -289,9 +294,11 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// [`Self::init_access`] must be called.
     unsafe fn from_states_uninitialized(
         world: &World,
-        fetch_state: <D as WorldQuery>::State,
-        filter_state: <F as WorldQuery>::State,
+        mut fetch_state: <D as WorldQuery>::State,
+        mut filter_state: <F as WorldQuery>::State,
     ) -> Self {
+        let matches =
+            Self::init_match_terms(world, &mut fetch_state, &mut filter_state, Vec::new());
         let mut component_access = FilteredAccess::default();
         D::update_component_access(&fetch_state, &mut component_access);
 
@@ -307,7 +314,9 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
 
         // For queries without dynamic filters the dense-ness of the query is equal to the dense-ness
         // of its static type parameters.
-        let mut is_dense = D::IS_DENSE && F::IS_DENSE;
+        // A wildcard's matches can be in sparse sets, so archetypes that share a table can
+        // resolve differently.
+        let mut is_dense = D::IS_DENSE && F::IS_DENSE && matches.is_empty();
 
         if let Some(default_filters) = world.get_resource::<DefaultQueryFilters>() {
             default_filters.modify_access(&mut component_access);
@@ -322,6 +331,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             is_dense,
             fetch_state,
             filter_state,
+            matches,
             delete_lock: DeleteLock::new(world.components(), &component_access),
             component_access,
             matched_tables: Default::default(),
@@ -338,7 +348,13 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// Creates a new [`QueryState`] from a given [`QueryBuilder`] and inherits its [`FilteredAccess`].
     pub fn from_builder(builder: &mut QueryBuilder<D, F>) -> Self {
         let mut fetch_state = D::init_state(builder.world_mut());
-        let filter_state = F::init_state(builder.world_mut());
+        let mut filter_state = F::init_state(builder.world_mut());
+        let matches = Self::init_match_terms(
+            builder.world(),
+            &mut fetch_state,
+            &mut filter_state,
+            builder.match_terms().to_vec(),
+        );
 
         let mut component_access = FilteredAccess::default();
         D::update_component_access(&fetch_state, &mut component_access);
@@ -351,7 +367,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         let mut component_access = builder.access().clone();
 
         // For dynamic queries the dense-ness is given by the query builder.
-        let mut is_dense = builder.is_dense();
+        let mut is_dense = builder.is_dense() && matches.is_empty();
 
         if let Some(default_filters) = builder.world().get_resource::<DefaultQueryFilters>() {
             default_filters.modify_access(&mut component_access);
@@ -366,6 +382,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             is_dense,
             fetch_state,
             filter_state,
+            matches,
             delete_lock: DeleteLock::new(builder.world().components(), &component_access),
             component_access,
             matched_tables: Default::default(),
@@ -380,6 +397,108 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         state.assert_no_conflicts_with_nested_queries(builder.world().into());
         state.update_archetypes(builder.world());
         state
+    }
+
+    /// Collects the match terms of `D`, then `F`, then the builder's `extra` terms.
+    fn init_match_terms(
+        world: &World,
+        fetch_state: &mut D::State,
+        filter_state: &mut F::State,
+        extra: Vec<MatchTerm>,
+    ) -> MatchCache {
+        let mut terms = Vec::new();
+        D::init_match_terms(fetch_state, &mut terms);
+        F::init_match_terms(filter_state, &mut terms);
+        terms.extend(extra);
+        MatchCache::new(terms, world.components())
+    }
+
+    /// Returns the wildcard match terms of this query: those of `D`, then those of `F`, then
+    /// those added by the [`QueryBuilder`], in order.
+    pub fn match_terms(&self) -> &[MatchTerm] {
+        self.matches.terms()
+    }
+
+    /// Calls [`WorldQuery::set_archetype`] on the data `fetch`, then [`WorldQuery::set_match`]
+    /// with the archetype's first row if the query has match terms.
+    ///
+    /// Every per-entity path calls this instead of `D::set_archetype`, so that terms resolve to
+    /// their first match. [`QueryMatchIter`] sets each row itself.
+    ///
+    /// # Safety
+    ///
+    /// The requirements of [`WorldQuery::set_archetype`] for `D`, with `self.fetch_state`, and the
+    /// archetype must be matched by this state.
+    #[inline]
+    pub(crate) unsafe fn set_archetype_fetch<'w>(
+        &self,
+        fetch: &mut D::Fetch<'w>,
+        archetype_id: ArchetypeId,
+        archetype: &'w Archetype,
+        table_id: TableId,
+        table: &'w Table,
+    ) {
+        // SAFETY: upheld by the caller.
+        unsafe {
+            D::set_archetype(
+                fetch,
+                &self.fetch_state,
+                archetype_id,
+                archetype,
+                table_id,
+                table,
+            );
+            if let Some(row) = self.matches.first_row(archetype_id) {
+                D::set_match(fetch, &self.fetch_state, row);
+            }
+        }
+    }
+
+    /// [`set_archetype_fetch`](Self::set_archetype_fetch) for the filter.
+    ///
+    /// # Safety
+    ///
+    /// The requirements of [`WorldQuery::set_archetype`] for `F`, with `self.filter_state`, and
+    /// the archetype must be matched by this state.
+    #[inline]
+    pub(crate) unsafe fn set_archetype_filter<'w>(
+        &self,
+        filter: &mut F::Fetch<'w>,
+        archetype_id: ArchetypeId,
+        archetype: &'w Archetype,
+        table_id: TableId,
+        table: &'w Table,
+    ) {
+        // SAFETY: upheld by the caller.
+        unsafe {
+            F::set_archetype(
+                filter,
+                &self.filter_state,
+                archetype_id,
+                archetype,
+                table_id,
+                table,
+            );
+            if let Some(row) = self.matches.first_row(archetype_id) {
+                F::set_match(filter, &self.filter_state, row);
+            }
+        }
+    }
+
+    /// Panics if this state, `NewD` or `NewF` has match terms, which transmuting and joining do
+    /// not support yet.
+    fn assert_no_match_terms<NewD: QueryData, NewF: QueryFilter>(
+        &self,
+        fetch_state: &mut NewD::State,
+        filter_state: &mut NewF::State,
+    ) {
+        let mut terms = Vec::new();
+        NewD::init_match_terms(fetch_state, &mut terms);
+        NewF::init_match_terms(filter_state, &mut terms);
+        assert!(
+            self.matches.is_empty() && terms.is_empty(),
+            "queries with wildcard match terms cannot be transmuted or joined yet"
+        );
     }
 
     fn assert_no_conflicts_with_nested_queries(&self, world: UnsafeWorldCell<'_>) {
@@ -710,6 +829,12 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         {
             let archetype_index = archetype.id().index();
             if !self.matched_archetypes.contains(archetype_index) {
+                if !self.matches.is_empty() && !self.matches.add_archetype(archetype) {
+                    // The terms' wildcards are in the component set, so a required term always
+                    // has a match.
+                    debug_assert!(false, "a required match term has no match");
+                    return;
+                }
                 self.matched_archetypes.grow_and_insert(archetype_index);
                 if !self.is_dense {
                     self.matched_storage_ids.push(StorageId {
@@ -765,7 +890,8 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
 
         let mut component_access = FilteredAccess::default();
         let mut fetch_state = NewD::get_state(world.components()).expect("Could not create fetch_state, Please initialize all referenced components before transmuting.");
-        let filter_state = NewF::get_state(world.components()).expect("Could not create filter_state, Please initialize all referenced components before transmuting.");
+        let mut filter_state = NewF::get_state(world.components()).expect("Could not create filter_state, Please initialize all referenced components before transmuting.");
+        self.assert_no_match_terms::<NewD, NewF>(&mut fetch_state, &mut filter_state);
 
         let mut self_access = self.component_access.clone();
         if D::IS_READ_ONLY {
@@ -819,6 +945,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             is_dense,
             fetch_state,
             filter_state,
+            matches: MatchCache::default(),
             delete_lock: DeleteLock::new(world.components(), &self_access),
             component_access: self_access,
             matched_tables: self.matched_tables.clone(),
@@ -887,8 +1014,13 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         let mut component_access = FilteredAccess::default();
         let mut new_fetch_state = NewD::get_state(world.components())
             .expect("Could not create fetch_state, Please initialize all referenced components before transmuting.");
-        let new_filter_state = NewF::get_state(world.components())
+        let mut new_filter_state = NewF::get_state(world.components())
             .expect("Could not create filter_state, Please initialize all referenced components before transmuting.");
+        self.assert_no_match_terms::<NewD, NewF>(&mut new_fetch_state, &mut new_filter_state);
+        assert!(
+            other.matches.is_empty(),
+            "queries with wildcard match terms cannot be transmuted or joined yet"
+        );
 
         let mut joined_component_access = self.component_access.clone();
         joined_component_access.extend(&other.component_access);
@@ -968,6 +1100,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             is_dense,
             fetch_state: new_fetch_state,
             filter_state: new_filter_state,
+            matches: MatchCache::default(),
             delete_lock: DeleteLock::new(world.components(), &joined_component_access),
             component_access: joined_component_access,
             matched_tables,
@@ -1246,6 +1379,29 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     #[inline]
     pub fn iter_mut<'w, 's>(&'s mut self, world: &'w mut World) -> QueryIter<'w, 's, D, F> {
         self.query_mut(world).iter_inner()
+    }
+
+    /// Returns an [`Iterator`] over the query results for the given [`World`], with one result
+    /// per entity and wildcard match. See [`Query::iter_matches`].
+    ///
+    /// This can only be called for read-only queries, see [`Self::iter_matches_mut`] for
+    /// write-queries.
+    #[inline]
+    pub fn iter_matches<'w, 's>(
+        &'s mut self,
+        world: &'w World,
+    ) -> QueryMatchIter<'w, 's, D::ReadOnly, F> {
+        self.query(world).iter_matches_inner()
+    }
+
+    /// Returns a [`QueryMatchIter`] over the query results for the given [`World`], with one
+    /// result per entity and wildcard match. See [`Query::iter_matches_mut`].
+    #[inline]
+    pub fn iter_matches_mut<'w, 's>(
+        &'s mut self,
+        world: &'w mut World,
+    ) -> QueryMatchIter<'w, 's, D, F> {
+        self.query_mut(world).iter_matches_inner()
     }
 
     /// Returns an [`Iterator`] over the query results for the given [`World`] without updating the query's archetypes.

@@ -16,9 +16,15 @@
 //! knowing about pairs.
 //!
 //! Registering a pair also registers two wildcards: `(R, *)`, written
-//! `(R, WILDCARD.entity())`, and `(*, T)`, written `(WILDCARD, T)`. Wildcards are never stored on
-//! an entity. Despawning `T` unregisters every pair that targets it, and unregistering `R`
-//! unregisters every pair of `R`.
+//! `(R, WILDCARD.entity())`, and `(*, T)`, written `(WILDCARD, T)`. Every world also has
+//! [`WILDCARD_PAIR`], `(*, *)`, which matches every pair, and [`WILDCARD`] on its own matches
+//! every component. Wildcards are never stored on an entity. Despawning `T` unregisters every
+//! pair that targets it, and unregistering `R` unregisters every pair of `R`.
+//!
+//! [`ANY`], written `_`, stands for a part of a query term that returns at most one result, the
+//! first match: `(R, _)` matches like `(R, *)` but returns one result per entity. No pair is
+//! registered with `_` as a part; query terms rewrite it to `*` (see
+//! [`QueryBuilder::match_pair`](crate::query::QueryBuilder::match_pair)).
 
 use alloc::{format, string::String, vec::Vec};
 use bevy_platform::collections::{HashMap, HashSet};
@@ -31,7 +37,7 @@ use crate::{
     component::{
         entity::{retire_and_despawn, unregister_pairs},
         Component, ComponentCloneBehavior, ComponentDescriptor, ComponentId, ComponentInfo,
-        Components, ComponentsRegistrator, StorageType, WILDCARD,
+        Components, ComponentsRegistrator, StorageType, ANY, WILDCARD, WILDCARD_PAIR,
     },
     entity::{Entity, EntityHashMap},
     lifecycle::HookContext,
@@ -47,6 +53,17 @@ use crate::{
 #[cfg_attr(feature = "bevy_reflect", derive(Reflect), reflect(Component, Debug))]
 pub struct Wildcard;
 
+/// Stands for any relationship or any target in a query term that returns at most one result,
+/// written `_`.
+///
+/// Its [`ComponentId`] is [`ANY`]. Unlike [`Wildcard`], no pair is ever registered with `_` as a
+/// part: query terms take the parts of a pair and rewrite `_` to `*` with a mode that keeps only
+/// the first match. It cannot be stored on an entity.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[component(immutable, clone_behavior = Ignore)]
+#[cfg_attr(feature = "bevy_reflect", derive(Reflect), reflect(Component, Debug))]
+pub struct Any;
+
 /// Whether a component is a plain component, a relationship pair or a wildcard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComponentKind {
@@ -61,7 +78,8 @@ pub enum ComponentKind {
         /// What the pair stores.
         ty: PairType,
     },
-    /// `(R, *)` with `relationship: Some(R)`, or `(*, T)` with `target: Some(T)`.
+    /// `(R, *)` with `relationship: Some(R)`, `(*, T)` with `target: Some(T)`, or `(*, *)`
+    /// ([`WILDCARD_PAIR`]) with neither.
     ///
     /// Wildcards are never stored on an entity: archetypes and queries use them to find the
     /// pairs of a relationship or of a target.
@@ -335,10 +353,15 @@ impl PairIndex {
 impl Components {
     /// Returns the id of the pair `(relationship, target)`, if it is registered.
     ///
-    /// `(relationship, WILDCARD.entity())` returns `(R, *)`, and `(WILDCARD, target)`
-    /// returns `(*, T)`.
+    /// `(relationship, WILDCARD.entity())` returns `(R, *)`, `(WILDCARD, target)` returns
+    /// `(*, T)`, and `(WILDCARD, WILDCARD.entity())` returns [`WILDCARD_PAIR`]. No pair has [`ANY`]
+    /// as a part, so this returns `None` for one.
     pub fn pair_id(&self, relationship: ComponentId, target: Entity) -> Option<ComponentId> {
-        if target == WILDCARD.entity() {
+        if relationship == WILDCARD && target == WILDCARD.entity() {
+            Some(WILDCARD_PAIR)
+        } else if relationship == ANY || target == ANY.entity() {
+            None
+        } else if target == WILDCARD.entity() {
             self.relationship_wildcard(relationship)
         } else if relationship == WILDCARD {
             self.target_wildcard(target)
@@ -366,7 +389,7 @@ impl Components {
     }
 
     /// Returns the relationship and target of a pair or wildcard, using [`WILDCARD`] for the
-    /// wildcard part. Returns `None` for other components.
+    /// wildcard parts. Returns `None` for other components.
     pub fn pair_parts(&self, id: ComponentId) -> Option<(ComponentId, Entity)> {
         match self.get_info(id)?.kind() {
             ComponentKind::Pair {
@@ -382,7 +405,8 @@ impl Components {
                 target: Some(target),
                 ..
             } => Some((WILDCARD, target)),
-            ComponentKind::Plain | ComponentKind::Wildcard { .. } => None,
+            ComponentKind::Wildcard { .. } => Some((WILDCARD, WILDCARD.entity())),
+            ComponentKind::Plain => None,
         }
     }
 
@@ -611,7 +635,8 @@ impl ComponentsRegistrator<'_> {
     ///
     /// This also registers `(R, *)` and `(*, T)` if they are not registered yet.
     /// `(relationship, WILDCARD.entity())` registers and returns only `(R, *)`, and
-    /// `(WILDCARD, target)` only `(*, T)`.
+    /// `(WILDCARD, target)` only `(*, T)`. `(WILDCARD, WILDCARD.entity())` returns
+    /// [`WILDCARD_PAIR`], which every world registers.
     ///
     /// What the pair stores is derived from its parts (see [`PairType`]): the relationship's
     /// values, the values of the component whose entity is the target, or nothing. The pair
@@ -625,9 +650,13 @@ impl ComponentsRegistrator<'_> {
     ///
     /// # Panics
     ///
-    /// Panics if `relationship` is not a registered component, or if it is a pair or a
-    /// wildcard.
+    /// Panics if `relationship` is not a registered component, if it is a pair or a
+    /// wildcard, or if either part is [`ANY`].
     pub fn register_pair(&mut self, relationship: ComponentId, target: Entity) -> ComponentId {
+        assert!(
+            relationship != ANY && target != ANY.entity(),
+            "`_` only appears in query terms, and cannot be part of a registered pair"
+        );
         if let Some(id) = self.pair_id(relationship, target) {
             return id;
         }
@@ -684,6 +713,19 @@ impl ComponentsRegistrator<'_> {
             // Both wildcards were registered above.
             record.unwrap().pairs.push(id);
         }
+        id
+    }
+
+    /// Registers `(*, *)` at [`WILDCARD_PAIR`]. Called once, by [`World`] initialization.
+    pub(crate) fn register_wildcard_pair(&mut self) -> ComponentId {
+        let id =
+            self.register_component_with_descriptor(wildcard_descriptor(String::from("(*, *)")));
+        // SAFETY: just registered.
+        unsafe { self.components.components.get_mut(id).unwrap_unchecked() }.kind =
+            ComponentKind::Wildcard {
+                relationship: None,
+                target: None,
+            };
         id
     }
 
@@ -769,12 +811,16 @@ impl World {
     ///
     /// # Panics
     ///
-    /// Panics if `target` is not spawned, or if `relationship` is not a registered component
-    /// or is a pair or a wildcard.
+    /// Panics if `target` is not spawned, if `relationship` is not a registered component or
+    /// is a pair or a wildcard, or if either part is [`ANY`].
     pub fn register_pair(&mut self, relationship: ComponentId, target: Entity) -> ComponentId {
         if let Some(id) = self.components.pair_id(relationship, target) {
             return id;
         }
+        assert!(
+            relationship != ANY && target != ANY.entity(),
+            "`_` only appears in query terms, and cannot be part of a registered pair"
+        );
         assert!(
             target == WILDCARD.entity() || self.entities.contains_spawned(target),
             "cannot register a pair with target {target}, which is not spawned"
@@ -1329,6 +1375,175 @@ mod tests {
         let index = world.archetypes().component_index();
         assert_eq!(index[&any_target][&archetype.id()].count, 2);
         assert_eq!(index[&any_t1][&archetype.id()].count, 1);
+    }
+
+    #[test]
+    fn wildcard_pair_is_registered_with_the_world() {
+        let mut world = World::new();
+        let components = world.components();
+        assert_eq!(
+            components.pair_id(WILDCARD, WILDCARD.entity()),
+            Some(WILDCARD_PAIR)
+        );
+        assert_eq!(
+            components.pair_parts(WILDCARD_PAIR),
+            Some((WILDCARD, WILDCARD.entity()))
+        );
+        assert!(components
+            .get_info(WILDCARD_PAIR)
+            .unwrap()
+            .kind()
+            .is_pair_or_wildcard());
+        // Regression: this used to register a `(*, T)` whose target was `WILDCARD.entity()`.
+        assert_eq!(
+            world.register_pair(WILDCARD, WILDCARD.entity()),
+            WILDCARD_PAIR
+        );
+        assert_eq!(world.components().target_wildcard(WILDCARD.entity()), None);
+        assert_eq!(world.components().pair_id(ANY, WILDCARD.entity()), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "`_` only appears in query terms")]
+    fn registering_a_pair_with_any_target_panics() {
+        let mut world = World::new();
+        let likes = world.register_component::<Likes>();
+        world.register_pair(likes, ANY.entity());
+    }
+
+    #[test]
+    #[should_panic(expected = "`_` only appears in query terms")]
+    fn registering_a_pair_with_any_relationship_panics() {
+        let mut world = World::new();
+        let t = world.spawn_empty().id();
+        world.register_pair(ANY, t);
+    }
+
+    fn insert_unit_by_id(world: &mut World, id: ComponentId) {
+        let source = world.spawn_empty().id();
+        OwningPtr::make((), |ptr| {
+            // SAFETY: the wildcards and `Any` have the layout of `()`.
+            unsafe { world.entity_mut(source).insert_by_id(id, ptr) };
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot be stored on an entity")]
+    fn inserting_wildcard_by_id_panics() {
+        insert_unit_by_id(&mut World::new(), WILDCARD);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot be stored on an entity")]
+    fn inserting_wildcard_pair_by_id_panics() {
+        insert_unit_by_id(&mut World::new(), WILDCARD_PAIR);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot be stored on an entity")]
+    fn inserting_any_by_id_panics() {
+        insert_unit_by_id(&mut World::new(), ANY);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot be stored on an entity")]
+    fn inserting_the_wildcard_marker_panics() {
+        World::new().spawn(Wildcard);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot be stored on an entity")]
+    fn inserting_the_any_marker_panics() {
+        World::new().spawn((A, Any));
+    }
+
+    #[test]
+    fn archetypes_match_any_component_and_any_pair() {
+        let mut world = World::new();
+        let likes = world.register_component::<Likes>();
+        let t = world.spawn_empty().id();
+        let pair = world.register_pair(likes, t);
+        let plain = world.spawn(A).id();
+        let paired = world.spawn(A).id();
+        insert_pair(&mut world, paired, pair, Likes(1));
+        let empty = world.spawn_empty().id();
+
+        let archetype = |e: Entity| &world.archetypes()[world.entity(e).archetype().id()];
+        assert!(archetype(plain).matches_id(WILDCARD));
+        assert!(!archetype(plain).matches_id(WILDCARD_PAIR));
+        assert!(archetype(paired).matches_id(WILDCARD));
+        assert!(archetype(paired).matches_id(WILDCARD_PAIR));
+        assert!(!archetype(empty).matches_id(WILDCARD));
+        assert_eq!(
+            archetype(paired).pairs(),
+            archetype(paired).wildcard_pair_records(WILDCARD_PAIR)
+        );
+        assert_eq!(
+            archetype(paired)
+                .pairs()
+                .iter()
+                .map(|pair| (pair.id, pair.relationship, pair.target))
+                .collect::<Vec<_>>(),
+            alloc::vec![(pair, likes, t)]
+        );
+        assert!(archetype(plain).pairs().is_empty());
+        let index = world.archetypes().component_index();
+        let paired_id = archetype(paired).id();
+        assert_eq!(index[&WILDCARD][&paired_id].count, 2);
+        assert_eq!(index[&WILDCARD_PAIR][&paired_id].count, 1);
+        assert!(!index[&WILDCARD_PAIR].contains_key(&archetype(plain).id()));
+        assert!(!index[&WILDCARD].contains_key(&archetype(empty).id()));
+    }
+
+    #[test]
+    fn query_by_any_component_and_any_pair() {
+        let mut world = World::new();
+        let likes = world.register_component::<Likes>();
+        let t = world.spawn_empty().id();
+        let pair = world.register_pair(likes, t);
+        let mut with_any = QueryBuilder::<Entity>::new(&mut world)
+            .with_id(WILDCARD)
+            .build();
+        let mut with_any_pair = QueryBuilder::<Entity>::new(&mut world)
+            .with_id(WILDCARD_PAIR)
+            .build();
+        let mut without_any_pair = QueryBuilder::<Entity>::new(&mut world)
+            .with::<A>()
+            .without_id(WILDCARD_PAIR)
+            .build();
+        // `WILDCARD` is this query's only required id.
+        let mut read_any = QueryBuilder::<FilteredEntityRef>::new(&mut world)
+            .ref_id(WILDCARD)
+            .build();
+        assert!(read_any.component_access().required.contains(WILDCARD));
+
+        let plain = world.spawn(A).id();
+        let paired = world.spawn(A).id();
+        insert_pair(&mut world, paired, pair, Likes(1));
+        let only_pair = world.spawn_empty().id();
+        insert_pair(&mut world, only_pair, pair, Likes(2));
+        world.spawn_empty();
+
+        let sorted = |mut entities: Vec<Entity>| {
+            entities.sort();
+            entities
+        };
+        assert_eq!(
+            sorted(with_any.iter(&world).collect()),
+            sorted(alloc::vec![plain, paired, only_pair])
+        );
+        assert_eq!(
+            sorted(with_any_pair.iter(&world).collect()),
+            sorted(alloc::vec![paired, only_pair])
+        );
+        assert_eq!(
+            without_any_pair.iter(&world).collect::<Vec<_>>(),
+            alloc::vec![plain]
+        );
+        assert_eq!(
+            sorted(read_any.iter(&world).map(|e| e.id()).collect()),
+            sorted(alloc::vec![plain, paired, only_pair])
+        );
     }
 
     #[test]

@@ -3,10 +3,11 @@ use crate::{
     change_detection::{SummaryTick, Tick},
     component::{Component, ComponentId, Components, StorageType},
     entity::{Entities, Entity},
-    query::{FilteredAccess, FilteredAccessSet, StorageSwitch, WorldQuery},
+    query::{FilteredAccess, FilteredAccessSet, MatchTerm, MatchedId, StorageSwitch, WorldQuery},
     storage::{ComponentSparseSet, Table, TableId, TableRow},
     world::{unsafe_world_cell::UnsafeWorldCell, World},
 };
+use alloc::vec::Vec;
 use bevy_ptr::ThinSlicePtr;
 use bevy_utils::prelude::DebugName;
 use core::{cell::UnsafeCell, marker::PhantomData};
@@ -560,6 +561,36 @@ macro_rules! impl_or_query_filter {
             fn update_archetypes(state: &mut Self::State, _world: UnsafeWorldCell) {
                 let ($($filter,)*) = state;
                 $($filter::update_archetypes($filter, _world);)*
+            }
+
+            fn init_match_terms(state: &mut Self::State, terms: &mut Vec<MatchTerm>) {
+                let ($($filter,)*) = state;
+                let start = terms.len();
+                $($filter::init_match_terms($filter, terms);)*
+                for term in &mut terms[start..] {
+                    term.optional = true;
+                }
+            }
+
+            #[inline]
+            unsafe fn set_match<'w>(
+                fetch: &mut Self::Fetch<'w>,
+                state: &Self::State,
+                matched: &[MatchedId],
+            ) {
+                // `set_archetype` sets nothing for archetypal filters.
+                if Self::IS_ARCHETYPAL {
+                    return;
+                }
+                let ($($filter,)*) = fetch;
+                let ($($state,)*) = state;
+                $(
+                    if $filter.matches {
+                        // SAFETY: The invariants are upheld by the caller, and `set_archetype`
+                        // was called on the inner fetch because it matches.
+                        unsafe { $filter::set_match(&mut $filter.fetch, $state, matched); }
+                    }
+                )*
             }
         }
 
