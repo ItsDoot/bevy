@@ -13,14 +13,17 @@ use tracing::info;
 use crate::{
     bundle::{Bundle, InsertMode},
     change_detection::MaybeLocation,
-    component::{Component, ComponentId},
-    entity::{Entity, EntityClonerBuilder, OptIn, OptOut},
-    error::EntityCommandOutput,
+    component::{Component, ComponentId, OnDespawnTarget},
+    entity::{Entity, EntityClonerBuilder, EntityNotSpawnedError, OptIn, OptOut},
+    error::{EntityCommandOutput, Result},
     name::Name,
     observer::IntoEntityObserver,
     relationship::RelationshipHookMode,
     system::Command,
-    world::{error::EntityMutableFetchError, EntityWorldMut, FromWorld, World},
+    world::{
+        error::{EntityMutableFetchError, InsertPairOfDespawnedTargetError},
+        EntityWorldMut, FromWorld, World,
+    },
 };
 use bevy_ptr::{move_as_ptr, OwningPtr};
 
@@ -248,9 +251,42 @@ pub fn remove_by_id(component_id: ComponentId) -> impl EntityCommand {
 }
 
 /// An [`EntityCommand`] that inserts `value` as the pair `(R, target)`.
-pub fn insert_pair<R: Component>(target: Entity, value: R) -> impl EntityCommand {
-    move |mut entity: EntityWorldMut| {
+///
+/// If `target` was despawned, the command does what despawning `target` does to the entities
+/// that have the pair, according to the [`OnDespawnTarget`] of `R`: with
+/// [`OnDespawnTarget::Remove`] it does nothing, with [`OnDespawnTarget::Despawn`] it despawns the
+/// entity, and with [`OnDespawnTarget::Panic`] it returns an
+/// [`InsertPairOfDespawnedTargetError`]. The result does not depend on whether the command runs
+/// before or after the despawn.
+///
+/// Returns an error, and changes nothing, if `target` is allocated but not spawned yet.
+pub fn insert_pair<R: Component>(target: Entity, value: R) -> impl EntityCommand<Out = Result> {
+    move |mut entity: EntityWorldMut| -> Result {
+        match entity.world().entities().get_spawned(target) {
+            Ok(_) => {}
+            // The generation moved on: the target was despawned.
+            Err(EntityNotSpawnedError::Invalid(_)) => {
+                let relationship = entity.world_scope(World::register_component::<R>);
+                let components = entity.world().components();
+                return match components.on_despawn_target(relationship) {
+                    OnDespawnTarget::Remove => Ok(()),
+                    OnDespawnTarget::Despawn => {
+                        entity.despawn();
+                        Ok(())
+                    }
+                    OnDespawnTarget::Panic => Err(InsertPairOfDespawnedTargetError {
+                        entity: entity.id(),
+                        relationship: components.get_name(relationship).expect("registered"),
+                        target,
+                    }
+                    .into()),
+                };
+            }
+            // Allocated but not spawned yet: the command that spawns it has not run.
+            Err(error @ EntityNotSpawnedError::ValidButNotSpawned(_)) => return Err(error.into()),
+        }
         entity.insert_pair(target, value);
+        Ok(())
     }
 }
 

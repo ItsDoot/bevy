@@ -11,7 +11,7 @@ mod pair;
 mod register;
 mod required;
 
-pub(crate) use cleanup::{despawn_target_pairs, retire_now, Cleanup};
+pub(crate) use cleanup::{assert_can_despawn, despawn_target_pairs, retire_now, Cleanup};
 pub use clone::*;
 pub use constants::*;
 pub(crate) use delete_lock::DeleteLock;
@@ -20,7 +20,7 @@ pub use entity::{ComponentDefinition, ComponentLayout, IsComponent, OnDespawnCom
 pub use info::*;
 pub use map::ComponentMap;
 pub(crate) use map::{DenseComponentMap, ImmutableDenseComponentMap};
-pub(crate) use pair::{assert_target_can_despawn, PairPart};
+pub(crate) use pair::PairPart;
 pub use pair::{
     Any, ComponentKind, Exclusive, OnDespawnTarget, PairIsTag, PairOf, PairType, Wildcard,
 };

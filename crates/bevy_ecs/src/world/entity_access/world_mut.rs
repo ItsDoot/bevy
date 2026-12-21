@@ -5,8 +5,8 @@ use crate::{
     },
     change_detection::{ComponentTicks, MaybeLocation, MutUntyped, Tick},
     component::{
-        assert_target_can_despawn, despawn_target_pairs, Component, ComponentId, Components,
-        Mutable, PairPart, StorageType, LOW_COMPONENT_IDS,
+        assert_can_despawn, despawn_target_pairs, Component, ComponentId, Components, Mutable,
+        PairPart, StorageType, IS_COMPONENT, LOW_COMPONENT_IDS,
     },
     entity::{Entity, EntityCloner, EntityClonerBuilder, EntityLocation, OptIn, OptOut},
     event::{EntityEvent, EventTriggerState},
@@ -1903,12 +1903,15 @@ impl<'w> EntityWorldMut<'w> {
             // If there is no location, we are already despawned
             return;
         };
-        // Within a cleanup pass, the targets that the pass despawns were checked with the target
-        // that started it, and the pass checks those that hooks and observers despawn.
-        if !self.world.cleanup.is_running() && self.world.components.is_pair_target(self.entity) {
-            assert_target_can_despawn(self.world, self.entity);
-        }
         let archetype = &self.world.archetypes[location.archetype_id];
+        // Within a cleanup pass, the entities that the pass despawns were checked with the entity
+        // that started it, and the pass checks the targets that hooks and observers despawn.
+        if !self.world.cleanup.is_running()
+            && (archetype.contains(IS_COMPONENT)
+                || self.world.components.is_pair_target(self.entity))
+        {
+            assert_can_despawn(self.world, self.entity);
+        }
 
         // SAFETY: Archetype cannot be mutably aliased by DeferredWorld
         let (archetype, mut deferred_world) = unsafe {

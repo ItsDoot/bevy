@@ -8,8 +8,8 @@
 
 use crate::{
     component::{
-        Component, ComponentDescriptor, ComponentId, ComponentInfo, ComponentKind, StorageType,
-        LOW_COMPONENT_IDS,
+        Component, ComponentDescriptor, ComponentId, ComponentInfo, ComponentKind, Components,
+        StorageType, LOW_COMPONENT_IDS,
     },
     entity::Entity,
     lifecycle::HookContext,
@@ -51,26 +51,32 @@ impl IsComponent {
                 "component entity {entity} cannot be despawned and `IsComponent` cannot be removed from it"
             );
         }
-        let name = components.get_name(id).expect("registered");
-        // A pair or wildcard that a query locks becomes a tombstone instead, so that despawning
-        // a target never panics.
-        let is_pair = components
-            .get_info(id)
-            .is_some_and(|info| info.kind().is_pair_or_wildcard());
-        assert!(
-            is_pair || !components.is_delete_locked(id),
-            "cannot unregister component {name}: a query accesses it"
-        );
-        assert!(
-            components
-                .get_required_by(id)
-                .is_none_or(IndexSet::is_empty),
-            "cannot unregister component {name}: other components require it"
-        );
-        world
-            .commands()
-            .queue(move |world: &mut World| super::cleanup::unregister_component(world, id));
+        assert_can_unregister(components, id);
+        world.commands().queue(move |world: &mut World| {
+            super::cleanup::unregister_component(world, id, policy);
+        });
     }
+}
+
+/// Panics if the registered component `id` cannot be unregistered: because a query accesses it,
+/// unless it is a pair or a wildcard, or because another component requires it.
+pub(super) fn assert_can_unregister(components: &Components, id: ComponentId) {
+    let name = components.get_name(id).expect("registered");
+    // A pair or wildcard that a query locks becomes a tombstone instead, so that despawning a
+    // target never panics.
+    let is_pair = components
+        .get_info(id)
+        .is_some_and(|info| info.kind().is_pair_or_wildcard());
+    assert!(
+        is_pair || !components.is_delete_locked(id),
+        "cannot unregister component {name}: a query accesses it"
+    );
+    assert!(
+        components
+            .get_required_by(id)
+            .is_none_or(IndexSet::is_empty),
+        "cannot unregister component {name}: other components require it"
+    );
 }
 
 /// What happens when the entity of a component is despawned, or [`IsComponent`] is removed from it.
@@ -78,6 +84,38 @@ impl IsComponent {
 /// Insert this on a component entity to choose. A component entity without it behaves as
 /// [`OnDespawnComponent::Panic`]. Components defined with a [`ComponentDefinition`] get
 /// [`OnDespawnComponent::Remove`].
+///
+/// On a relationship `R`, the policy also applies to `(R, *)` and every pair of `R`. The policy of
+/// the targets of pairs is [`OnDespawnTarget`](crate::component::OnDespawnTarget).
+///
+/// ```
+/// # use bevy_ecs::{component::{ComponentCloneBehavior, ComponentDefinition, ComponentDescriptor, OnDespawnComponent, StorageType}, prelude::*, ptr::OwningPtr};
+/// # use core::alloc::Layout;
+/// let mut world = World::new();
+/// // SAFETY: `u32` needs no drop function, and is `Send + Sync`.
+/// let descriptor = unsafe {
+///     ComponentDescriptor::new_with_layout(
+///         "Poison",
+///         StorageType::Table,
+///         Layout::new::<u32>(),
+///         None,
+///         true,
+///         false,
+///         ComponentCloneBehavior::Default,
+///         None,
+///     )
+/// };
+/// let poison = world.spawn(ComponentDefinition::new(descriptor)).id();
+/// world.entity_mut(poison).insert(OnDespawnComponent::Despawn);
+/// let id = world.components().id_of(poison).unwrap();
+/// let victim = world.spawn_empty().id();
+/// OwningPtr::make(1_u32, |ptr| {
+///     // SAFETY: the component stores `u32`.
+///     unsafe { world.entity_mut(victim).insert_by_id(id, ptr) };
+/// });
+/// world.despawn(poison);
+/// assert!(world.get_entity(victim).is_err());
+/// ```
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[component(immutable, on_insert, clone_behavior = Ignore)]
 #[cfg_attr(
@@ -97,6 +135,15 @@ pub enum OnDespawnComponent {
     /// Unregistering panics while a query accesses the component, or while another component
     /// requires it.
     Remove,
+    /// Unregister the component, like [`OnDespawnComponent::Remove`], but despawn every entity
+    /// that has it instead of removing it. For a relationship, this also despawns every entity
+    /// that has a pair of it.
+    ///
+    /// The despawned entities are despawned like any other entity, so the component entities
+    /// and targets among them have their own policies applied in turn. Despawning the component
+    /// entity panics, before anything is despawned, if one of these despawns would panic.
+    /// Removing [`IsComponent`] instead checks each despawn as it happens.
+    Despawn,
 }
 
 impl OnDespawnComponent {
@@ -113,7 +160,7 @@ impl OnDespawnComponent {
         };
         let policy = *world.entity(entity).get::<Self>().unwrap();
         assert!(
-            policy != Self::Remove || info.type_id().is_none(),
+            policy == Self::Panic || info.type_id().is_none(),
             "component {} is a Rust type, which cannot be unregistered",
             info.name()
         );

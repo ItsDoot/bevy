@@ -35,6 +35,20 @@ pub struct TryInsertBatchError {
 #[error("Could not despawn entity: {0}")]
 pub struct EntityDespawnError(#[from] pub EntityNotSpawnedError);
 
+/// The error returned by the [`insert_pair`](crate::system::entity_command::insert_pair) command
+/// when the target of the pair was despawned and the relationship has
+/// [`OnDespawnTarget::Panic`](crate::component::OnDespawnTarget::Panic).
+#[derive(thiserror::Error, Debug, Clone)]
+#[error("Could not insert the pair ({relationship}, {target}) on entity {entity}: the target was despawned, and {relationship} has `OnDespawnTarget::Panic`")]
+pub struct InsertPairOfDespawnedTargetError {
+    /// The entity the pair was to be inserted on.
+    pub entity: Entity,
+    /// The name of the relationship.
+    pub relationship: DebugName,
+    /// The despawned target.
+    pub target: Entity,
+}
+
 /// An error that occurs when dynamically retrieving components from an entity.
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntityComponentError {

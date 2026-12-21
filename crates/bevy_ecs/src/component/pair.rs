@@ -38,7 +38,7 @@ use crate::{
         Component, ComponentCloneBehavior, ComponentDescriptor, ComponentId, ComponentInfo,
         Components, ComponentsRegistrator, StorageType, ANY, WILDCARD, WILDCARD_PAIR,
     },
-    entity::{Entities, Entity, EntityHashMap, EntityHashSet},
+    entity::{Entities, Entity, EntityHashMap},
     lifecycle::HookContext,
     world::{DeferredWorld, World},
 };
@@ -955,29 +955,6 @@ fn update_on_despawn_target(world: &mut World, entity: Entity) {
         None | Some(OnDespawnTarget::Remove) => policies.remove(&relationship),
         Some(policy) => policies.insert(relationship, policy),
     };
-}
-
-/// Panics if `target` cannot be despawned, because an entity has a pair targeting it whose
-/// relationship has [`OnDespawnTarget::Panic`], or because despawning `target` despawns an
-/// entity, through [`OnDespawnTarget::Despawn`], that cannot be despawned.
-pub(crate) fn assert_target_can_despawn(world: &World, target: Entity) {
-    let components = world.components();
-    if components.pairs.on_despawn_target.is_empty() {
-        return;
-    }
-    let mut targets = alloc::vec![target];
-    let mut visited = EntityHashSet::default();
-    visited.insert(target);
-    while let Some(target) = targets.pop() {
-        let Some(wildcard) = components.target_wildcard(target) else {
-            continue;
-        };
-        assert_holders_can_lose(world, wildcard, |despawned| {
-            if components.is_pair_target(despawned) && visited.insert(despawned) {
-                targets.push(despawned);
-            }
-        });
-    }
 }
 
 /// Panics if an entity has a pair that matches `(*, T)` whose relationship has

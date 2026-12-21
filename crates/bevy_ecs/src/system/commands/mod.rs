@@ -1522,6 +1522,11 @@ impl<'a> EntityCommands<'a> {
     ///
     /// You should prefer to use the typed API [`EntityCommands::insert`] where possible.
     ///
+    /// The command panics if `component_id` is no longer registered when it runs. A pair is
+    /// unregistered when its target or relationship is despawned: to insert a pair whose target
+    /// may be despawned before the command runs, use [`EntityCommands::insert_pair`], which
+    /// applies the relationship's [`OnDespawnTarget`](crate::component::OnDespawnTarget).
+    ///
     /// # Safety
     ///
     /// - [`ComponentId`] must be from the same world as `self`.
@@ -1865,7 +1870,12 @@ impl<'a> EntityCommands<'a> {
 
     /// Inserts `value` as the pair `(R, target)`, replacing the previous value of the pair.
     ///
-    /// See [`EntityWorldMut::insert_pair`].
+    /// See [`EntityWorldMut::insert_pair`]. Unlike it, this does not panic if `target` was
+    /// despawned when the command runs: it follows the [`OnDespawnTarget`](crate::component::OnDespawnTarget)
+    /// of `R`, so that the result is the same whether `target` is despawned before or after the
+    /// command runs. With [`OnDespawnTarget::Panic`](crate::component::OnDespawnTarget::Panic),
+    /// the command fails, and the error goes to the error handler. See
+    /// [`entity_command::insert_pair`].
     #[track_caller]
     pub fn insert_pair<R: Component>(&mut self, target: Entity, value: R) -> &mut Self {
         self.queue(entity_command::insert_pair(target, value))
