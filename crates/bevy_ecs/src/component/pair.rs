@@ -33,9 +33,9 @@ use core::alloc::Layout;
 use {crate::reflect::ReflectComponent, bevy_reflect::Reflect};
 
 use crate::{
-    archetype::ArchetypeEntity,
+    archetype::{Archetype, ArchetypeEntity, ComponentRecord},
     component::{
-        entity::{retire_and_despawn, unregister_pairs},
+        entity::{remove_from_every_entity, retire_and_despawn, retire_pairs},
         Component, ComponentCloneBehavior, ComponentDescriptor, ComponentId, ComponentInfo,
         Components, ComponentsRegistrator, StorageType, ANY, WILDCARD, WILDCARD_PAIR,
     },
@@ -942,27 +942,28 @@ pub(crate) fn assert_target_can_despawn(world: &World, target: Entity) {
     if components.pairs.on_despawn_target.is_empty() {
         return;
     }
-    for &pair in components.pairs_of_target(target) {
-        let Some((relationship, _)) = components.pair_parts(pair) else {
-            continue;
-        };
-        if components.on_despawn_target(relationship) != OnDespawnTarget::Panic {
+    let Some(wildcard) = components.target_wildcard(target) else {
+        return;
+    };
+    let archetypes = world.archetypes();
+    let Some(record) = archetypes.component_index().get(wildcard) else {
+        return;
+    };
+    for &archetype_id in record.archetypes() {
+        let archetype = &archetypes[archetype_id];
+        if archetype.is_empty() {
             continue;
         }
-        let held = world
-            .archetypes()
-            .component_index()
-            .get(&pair)
-            .is_some_and(|archetypes| {
-                archetypes
-                    .keys()
-                    .any(|&archetype| !world.archetypes()[archetype].is_empty())
-            });
-        assert!(
-            !held,
-            "cannot despawn {target}: entities have the pair {}, whose relationship has `OnDespawnTarget::Panic`",
-            components.get_name(pair).expect("registered")
-        );
+        let panicking = archetype
+            .wildcard_pair_records(wildcard)
+            .iter()
+            .find(|pair| components.on_despawn_target(pair.relationship) == OnDespawnTarget::Panic);
+        if let Some(pair) = panicking {
+            panic!(
+                "cannot despawn {target}: entities have the pair {}, whose relationship has `OnDespawnTarget::Panic`",
+                components.get_name(pair.id).expect("registered")
+            );
+        }
     }
 }
 
@@ -974,19 +975,22 @@ pub(crate) fn despawn_target_pairs(world: &mut World, target: Entity) {
         return;
     };
     let components = world.components();
-    let sources: Vec<Entity> = components
-        .pairs_of_target(target)
-        .iter()
-        .filter(|&&pair| {
-            components
-                .pair_parts(pair)
-                .is_some_and(|(relationship, _)| {
-                    components.on_despawn_target(relationship) == OnDespawnTarget::Despawn
+    let archetypes = world.archetypes();
+    let sources: Vec<Entity> = archetypes
+        .component_index()
+        .get(wildcard)
+        .into_iter()
+        .flat_map(ComponentRecord::archetypes)
+        .map(|&archetype| &archetypes[archetype])
+        .filter(|archetype| {
+            archetype
+                .wildcard_pair_records(wildcard)
+                .iter()
+                .any(|pair| {
+                    components.on_despawn_target(pair.relationship) == OnDespawnTarget::Despawn
                 })
         })
-        .filter_map(|pair| world.archetypes().component_index().get(pair))
-        .flat_map(|archetypes| archetypes.keys())
-        .flat_map(|&archetype| world.archetypes()[archetype].entities())
+        .flat_map(Archetype::entities)
         .map(ArchetypeEntity::id)
         .collect();
     for source in sources {
@@ -994,8 +998,9 @@ pub(crate) fn despawn_target_pairs(world: &mut World, target: Entity) {
             source.despawn();
         }
     }
+    remove_from_every_entity(world, wildcard);
     let pairs = world.components().pairs_of_target(target).to_vec();
-    unregister_pairs(world, &pairs);
+    retire_pairs(world, &pairs);
     retire_and_despawn(world, wildcard);
 }
 
@@ -1373,8 +1378,71 @@ mod tests {
         assert_eq!(archetype.wildcard_pairs(any_t2), &[p2]);
         assert_eq!(archetype.wildcard_pairs(likes), &[]);
         let index = world.archetypes().component_index();
-        assert_eq!(index[&any_target][&archetype.id()].count, 2);
-        assert_eq!(index[&any_t1][&archetype.id()].count, 1);
+        assert_eq!(
+            index
+                .get_record(any_target, archetype.id())
+                .unwrap()
+                .count(),
+            2
+        );
+        assert_eq!(index.get_record(any_t1, archetype.id()).unwrap().count(), 1);
+    }
+
+    /// Defines a relationship that is not a Rust type, so that it can be unregistered.
+    fn define_relationship(world: &mut World) -> ComponentId {
+        // SAFETY: `u32` needs no drop and is `Send + Sync`.
+        let descriptor = unsafe {
+            ComponentDescriptor::new_with_layout(
+                "Dynamic",
+                StorageType::Table,
+                Layout::new::<u32>(),
+                None,
+                true,
+                false,
+                ComponentCloneBehavior::Default,
+                None,
+            )
+        };
+        let relationship = world.spawn(ComponentDefinition::new(descriptor)).id();
+        world.components().id_of(relationship).unwrap()
+    }
+
+    fn insert_u32_pair(world: &mut World, entity: Entity, pair: ComponentId) {
+        OwningPtr::make(1_u32, |ptr| {
+            // SAFETY: pairs of `define_relationship` store `u32`.
+            unsafe { world.entity_mut(entity).insert_by_id(pair, ptr) };
+        });
+    }
+
+    #[test]
+    fn unregistering_the_relationship_removes_its_records() {
+        let mut world = World::new();
+        let a = world.register_component::<A>();
+        let relationship = define_relationship(&mut world);
+        let [t1, t2] = [world.spawn_empty().id(), world.spawn_empty().id()];
+        let held = world.register_pair(relationship, t1);
+        let unheld = world.register_pair(relationship, t2);
+        let any_target = world
+            .components()
+            .relationship_wildcard(relationship)
+            .unwrap();
+        let any_t1 = world.components().target_wildcard(t1).unwrap();
+        let source = world.spawn(A).id();
+        insert_u32_pair(&mut world, source, held);
+        let dead = world.entity(source).archetype().id();
+        let live = world.spawn(A).archetype().id();
+
+        world.despawn(relationship.entity());
+
+        let index = world.archetypes().component_index();
+        for id in [relationship, held, unheld, any_target, any_t1] {
+            assert!(index.get(id).is_none());
+        }
+        for id in [a, WILDCARD] {
+            assert!(index.get_record(id, dead).is_none());
+            assert!(index.get_record(id, live).is_some());
+        }
+        assert_eq!(world.entity(source).archetype().id(), live);
     }
 
     #[test]
@@ -1489,10 +1557,15 @@ mod tests {
         assert!(archetype(plain).pairs().is_empty());
         let index = world.archetypes().component_index();
         let paired_id = archetype(paired).id();
-        assert_eq!(index[&WILDCARD][&paired_id].count, 2);
-        assert_eq!(index[&WILDCARD_PAIR][&paired_id].count, 1);
-        assert!(!index[&WILDCARD_PAIR].contains_key(&archetype(plain).id()));
-        assert!(!index[&WILDCARD].contains_key(&archetype(empty).id()));
+        assert_eq!(index.get_record(WILDCARD, paired_id).unwrap().count(), 2);
+        assert_eq!(
+            index.get_record(WILDCARD_PAIR, paired_id).unwrap().count(),
+            1
+        );
+        assert!(index
+            .get_record(WILDCARD_PAIR, archetype(plain).id())
+            .is_none());
+        assert!(index.get_record(WILDCARD, archetype(empty).id()).is_none());
     }
 
     #[test]
@@ -1926,6 +1999,78 @@ mod tests {
         }
         assert_eq!(world.entity(driver).pairs::<Likes>().count(), 0);
         assert!(world.components().pairs_of_relationship(part_of).is_empty());
+    }
+
+    #[test]
+    fn despawn_policies_act_on_the_holders_only() {
+        let mut world = World::new();
+        let part_of = world.register_component::<PartOf>();
+        world
+            .entity_mut(part_of.entity())
+            .insert(OnDespawnTarget::Despawn);
+        let likes = world.register_component::<Likes>();
+        world
+            .entity_mut(likes.entity())
+            .insert(OnDespawnTarget::Panic);
+        let t = world.spawn_empty().id();
+        // Many pairs target `t`, but only some are held. The `Panic` one is not.
+        let mut unheld: Vec<ComponentId> = (0..20)
+            .map(|_| {
+                let relationship = define_relationship(&mut world);
+                world.register_pair(relationship, t)
+            })
+            .collect();
+        unheld.push(world.register_pair(likes, t));
+        let held_relationship = define_relationship(&mut world);
+        let held = world.register_pair(held_relationship, t);
+        let part = world.spawn(A).insert_pair(t, PartOf).id();
+        let holder = world.spawn(A).id();
+        insert_u32_pair(&mut world, holder, held);
+        let bystander = world.spawn(A).id();
+
+        world.despawn(t);
+
+        assert!(world.get_entity(part).is_err());
+        assert!(!world.entity(holder).contains_id(held));
+        assert!(world.get_entity(bystander).is_ok());
+        for pair in unheld.into_iter().chain([held]) {
+            assert!(world.components().get_info(pair).is_none());
+        }
+        assert!(world.components().target_wildcard(t).is_none());
+    }
+
+    #[test]
+    fn unregistering_the_relationship_while_a_hook_inserts_its_pair_again() {
+        #[derive(Resource, Default)]
+        struct Removals(usize);
+
+        fn on_remove(mut world: DeferredWorld, context: HookContext) {
+            let mut removals = world.resource_mut::<Removals>();
+            removals.0 += 1;
+            if removals.0 == 1 {
+                world.commands().queue(move |world: &mut World| {
+                    insert_u32_pair(world, context.entity, context.component_id);
+                });
+            }
+        }
+
+        let mut world = World::new();
+        world.init_resource::<Removals>();
+        let relationship = define_relationship(&mut world);
+        world
+            .register_component_hooks_by_id(relationship)
+            .unwrap()
+            .on_remove(on_remove);
+        let t = world.spawn_empty().id();
+        let pair = world.register_pair(relationship, t);
+        let source = world.spawn_empty().id();
+        insert_u32_pair(&mut world, source, pair);
+
+        world.despawn(relationship.entity());
+
+        assert_eq!(world.resource::<Removals>().0, 2);
+        assert!(!world.entity(source).contains_id(pair));
+        assert!(world.components().get_info(pair).is_none());
     }
 
     #[test]

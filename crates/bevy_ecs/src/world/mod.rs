@@ -630,7 +630,7 @@ impl World {
         let requiree = self.register_component::<T>();
 
         // TODO: Remove this panic and update archetype edges accordingly when required components are added
-        if self.archetypes().component_index().contains_key(&requiree) {
+        if self.archetypes().component_index().contains(requiree) {
             return Err(RequiredComponentsError::ArchetypeExists(requiree));
         }
 

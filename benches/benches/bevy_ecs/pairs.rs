@@ -1,4 +1,5 @@
 use bevy_ecs::{
+    component::{ComponentDescriptor, OnDespawnTarget},
     prelude::*,
     query::{PairMatch, Pairs},
 };
@@ -9,7 +10,8 @@ criterion_group!(
     benches,
     insert_pairs_distinct_targets,
     iterate_pairs,
-    despawn_pair_target
+    despawn_pair_target,
+    despawn_target_of_registered_pairs
 );
 
 #[derive(Component, Clone, Copy)]
@@ -134,6 +136,45 @@ fn despawn_pair_target(c: &mut Criterion) {
                     world.despawn(*target);
                 },
                 BatchSize::SmallInput,
+            );
+        });
+    }
+
+    group.finish();
+}
+
+/// Despawns a target that `n` pairs with distinct relationships are registered for, of which one
+/// entity holds one. A relationship of an unheld pair has [`OnDespawnTarget::Despawn`], so the
+/// despawn looks for holders.
+fn despawn_target_of_registered_pairs(c: &mut Criterion) {
+    let mut group = c.benchmark_group("pairs_despawn_target_of_registered_pairs");
+    group.warm_up_time(core::time::Duration::from_millis(500));
+    group.measurement_time(core::time::Duration::from_secs(4));
+
+    for n in [1, 100, 10_000] {
+        group.bench_function(format!("{n}_pairs"), |bencher| {
+            bencher.iter_batched_ref(
+                || {
+                    let mut world = World::new();
+                    let target = world.spawn_empty().id();
+                    world.spawn(Plain(1)).insert_pair(target, Rel(1));
+                    for i in 1..n {
+                        // Each call registers a new component, also for the same type.
+                        let relationship = world
+                            .register_component_with_descriptor(ComponentDescriptor::new::<Rel>());
+                        if i == 1 {
+                            world
+                                .entity_mut(relationship.entity())
+                                .insert(OnDespawnTarget::Despawn);
+                        }
+                        world.register_pair(relationship, target);
+                    }
+                    (world, target)
+                },
+                |(world, target)| {
+                    world.despawn(*target);
+                },
+                BatchSize::PerIteration,
             );
         });
     }

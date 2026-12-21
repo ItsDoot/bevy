@@ -7,7 +7,7 @@
 //! Inserting a [`ComponentDefinition`] on an entity defines a new component at that entity.
 
 use crate::{
-    archetype::{ArchetypeEntity, ArchetypeFlags, ArchetypeId},
+    archetype::ArchetypeEntity,
     component::{
         Component, ComponentDescriptor, ComponentId, ComponentInfo, ComponentKind, StorageType,
         LOW_COMPONENT_IDS, WILDCARD,
@@ -141,12 +141,14 @@ pub(super) fn unregister_component(world: &mut World, id: ComponentId) {
     match kind {
         ComponentKind::Plain => {
             if let Some(wildcard) = world.components().relationship_wildcard(id) {
+                remove_from_every_entity(world, wildcard);
                 let pairs = world.components().pairs_of_relationship(id).to_vec();
-                unregister_pairs(world, &pairs);
+                retire_pairs(world, &pairs);
                 retire_and_despawn(world, wildcard);
             }
         }
         ComponentKind::Wildcard { .. } => {
+            remove_from_every_entity(world, id);
             let (relationship, target) = world.components().pair_parts(id).expect("a wildcard");
             let pairs = if relationship == WILDCARD {
                 world.components().pairs_of_target(target).to_vec()
@@ -156,24 +158,19 @@ pub(super) fn unregister_component(world: &mut World, id: ComponentId) {
                     .pairs_of_relationship(relationship)
                     .to_vec()
             };
-            unregister_pairs(world, &pairs);
+            retire_pairs(world, &pairs);
         }
         ComponentKind::Pair { .. } => {}
     }
     // Wildcards are never stored on an entity, and the pairs they stand for are gone.
     if !matches!(kind, ComponentKind::Wildcard { .. }) {
-        remove_from_every_entity(world, &[id]);
+        remove_from_every_entity(world, id);
     }
     retire_component(world, id);
 }
 
-/// Unregisters the pairs `pairs`: removes them from every entity, with one move per entity, then
-/// retires them and despawns their entities.
-pub(super) fn unregister_pairs(world: &mut World, pairs: &[ComponentId]) {
-    if pairs.is_empty() {
-        return;
-    }
-    remove_from_every_entity(world, pairs);
+/// Retires the pairs `pairs`, which no entity stores, and despawns their entities.
+pub(super) fn retire_pairs(world: &mut World, pairs: &[ComponentId]) {
     for &pair in pairs {
         retire_and_despawn(world, pair);
     }
@@ -194,31 +191,29 @@ pub(super) fn retire_and_despawn(world: &mut World, id: ComponentId) {
     }
 }
 
-/// Removes the components `ids` from every entity that has any of them. Each entity moves once,
-/// to the archetype without all of them.
+/// Removes the component `id`, or for a wildcard `(R, *)`, `(*, T)` or `(*, *)` every pair that
+/// matches it, from every entity that has one. Each entity moves once, to the archetype without
+/// all of them.
 ///
 /// Hooks and observers of the removal may insert the components again, so this repeats until
 /// no entity has any of them.
-fn remove_from_every_entity(world: &mut World, ids: &[ComponentId]) {
+pub(super) fn remove_from_every_entity(world: &mut World, id: ComponentId) {
     loop {
-        let mut archetype_ids: Vec<ArchetypeId> = ids
-            .iter()
-            .filter_map(|id| world.archetypes().component_index().get(id))
-            .flat_map(|archetypes| archetypes.keys().copied())
-            .collect();
-        archetype_ids.sort_unstable();
-        archetype_ids.dedup();
+        let archetypes = world.archetypes();
+        let Some(record) = archetypes.component_index().get(id) else {
+            break;
+        };
         let mut moves: Vec<(Vec<ComponentId>, Vec<Entity>)> = Vec::new();
-        for archetype_id in archetype_ids {
-            let archetype = &world.archetypes()[archetype_id];
+        for &archetype_id in record.archetypes() {
+            let archetype = &archetypes[archetype_id];
             if archetype.is_empty() {
                 continue;
             }
-            let removed = ids
-                .iter()
-                .copied()
-                .filter(|&id| archetype.contains(id))
-                .collect();
+            let removed = if archetype.contains(id) {
+                alloc::vec![id]
+            } else {
+                archetype.wildcard_pairs(id).to_vec()
+            };
             let entities = archetype
                 .entities()
                 .iter()
@@ -239,24 +234,14 @@ fn remove_from_every_entity(world: &mut World, ids: &[ComponentId]) {
     }
 }
 
-/// Marks the archetypes of the component `id` dead, and frees it or, for a locked pair or
-/// wildcard, makes it a tombstone. No entity may store `id` anymore.
+/// Marks the archetypes of the component `id` dead and removes them and `id` from the component
+/// index, then frees `id` or, for a locked pair or wildcard, makes it a tombstone. No entity may
+/// store `id` anymore.
 pub(crate) fn retire_component(world: &mut World, id: ComponentId) {
     let kind = world.components().get_info(id).expect("registered").kind();
-    if !matches!(kind, ComponentKind::Wildcard { .. }) {
-        let dead: Vec<ArchetypeId> = world
-            .archetypes()
-            .component_index()
-            .get(&id)
-            .into_iter()
-            .flat_map(|archetypes| archetypes.keys().copied())
-            .collect();
-        for archetype_id in dead {
-            world.archetypes[archetype_id]
-                .flags
-                .insert(ArchetypeFlags::DEAD);
-        }
-    }
+    world
+        .archetypes
+        .retire_component(id, matches!(kind, ComponentKind::Wildcard { .. }));
     if kind.is_pair_or_wildcard() {
         world.components.forget_pair(id);
         if world.components.delete_locks.tombstone_if_locked(id) {
@@ -463,6 +448,7 @@ fn define_component(world: &mut World, entity: Entity) {
 mod tests {
     use super::*;
     use crate::{
+        archetype::ArchetypeFlags,
         component::{ComponentDescriptor, ComponentId, FIRST_USER_COMPONENT, LOW_COMPONENT_IDS},
         lifecycle::{Add, Remove},
         name::Name,

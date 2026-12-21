@@ -22,8 +22,9 @@
 use crate::{
     bundle::BundleId,
     component::{
-        ComponentId, ComponentKind, Components, DenseComponentMap, ImmutableDenseComponentMap,
-        RequiredComponentConstructor, StorageType, WILDCARD, WILDCARD_PAIR,
+        ComponentId, ComponentKind, ComponentMap, Components, DenseComponentMap,
+        ImmutableDenseComponentMap, RequiredComponentConstructor, StorageType, WILDCARD,
+        WILDCARD_PAIR,
     },
     entity::{Entity, EntityLocation},
     event::{Event, EventKey},
@@ -489,19 +490,26 @@ impl Archetype {
                     }
                 }
             }
-            component_index
-                .entry(component_id)
-                .or_default()
-                .insert(id, ArchetypeRecord { column, count: 1 });
+            component_index.insert(
+                component_id,
+                id,
+                ArchetypeRecord {
+                    column: column.map(|column| column as u32),
+                    count: 1,
+                },
+            );
         }
 
         // `*` matches every component, and `(*, *)` every pair, as in flecs.
         let component_count = archetype_components.len();
         if component_count > 0 {
-            component_index.entry(WILDCARD).or_default().insert(
+            // Table components come first, so the first component has column 0 if the archetype
+            // has a table component.
+            component_index.insert(
+                WILDCARD,
                 id,
                 ArchetypeRecord {
-                    column: None,
+                    column: (next_column > 0).then_some(0),
                     count: component_count as u16,
                 },
             );
@@ -513,10 +521,11 @@ impl Archetype {
         let mut archetype_wildcards = DenseComponentMap::with_capacity(wildcards.len());
         for (wildcard, pairs) in wildcards {
             observers.update_archetype_flags(wildcard, &mut flags);
-            component_index.entry(wildcard).or_default().insert(
+            component_index.insert(
+                wildcard,
                 id,
                 ArchetypeRecord {
-                    column: None,
+                    column: pairs[0].column,
                     count: pairs.len() as u16,
                 },
             );
@@ -905,9 +914,155 @@ struct ArchetypeComponents {
     sparse_set_components: Box<[ComponentId]>,
 }
 
-/// Maps a [`ComponentId`] to the list of [`Archetypes`]([`Archetype`]) that contain the [`Component`](crate::component::Component),
-/// along with an [`ArchetypeRecord`] which contains some metadata about how the component is stored in the archetype.
-pub type ComponentIndex = HashMap<ComponentId, HashMap<ArchetypeId, ArchetypeRecord>>;
+/// Finds the archetypes that have a component, a pair or a wildcard.
+///
+/// The index holds one [`ComponentRecord`] per id that at least one live archetype matches. A
+/// record lists the archetypes in [`ArchetypeId`] order, each with an [`ArchetypeRecord`] that
+/// says where the id is in the archetype.
+///
+/// Besides the ids an archetype stores, it is registered under every wildcard it matches:
+/// `(R, *)` and `(*, T)` for each of its pairs `(R, T)`, `(*, *)` if it has a pair, and
+/// [`WILDCARD`] if it has a component. A wildcard's record counts the archetype's components
+/// that match it, and points at the first one. For an archetype with the table components
+/// `(Eats, Apples), (Eats, Pears)`:
+///
+/// | id               | column | count |
+/// |------------------|--------|-------|
+/// | `(Eats, Apples)` | 0      | 1     |
+/// | `(Eats, Pears)`  | 1      | 1     |
+/// | `(Eats, *)`      | 0      | 2     |
+/// | `(*, Apples)`    | 0      | 1     |
+/// | `(*, Pears)`     | 1      | 1     |
+/// | `(*, *)`         | 0      | 2     |
+/// | `*`              | 0      | 2     |
+///
+/// The index answers which archetypes have an id. The other direction, which of an archetype's
+/// pairs match a wildcard, is kept on the archetype: see [`Archetype::wildcard_pairs`] and
+/// [`Archetype::wildcard_pair_records`]. Pair ids are not ordered by relationship or target, so
+/// the matches of a wildcard are not adjacent in [`Archetype::components`].
+///
+/// Archetypes that become dead because one of their components was unregistered are removed
+/// from the index, as is the record of the unregistered id.
+#[derive(Debug, Default)]
+pub struct ComponentIndex {
+    records: ComponentMap<ComponentRecord>,
+}
+
+impl ComponentIndex {
+    /// Returns the record of `id`, or `None` if no archetype matches `id`.
+    #[inline]
+    pub fn get(&self, id: ComponentId) -> Option<&ComponentRecord> {
+        self.records.get(id)
+    }
+
+    /// Returns `true` if an archetype matches `id`.
+    #[inline]
+    pub fn contains(&self, id: ComponentId) -> bool {
+        self.records.contains(id)
+    }
+
+    /// Returns where `id` is in `archetype`, or `None` if `archetype` does not match `id`.
+    #[inline]
+    pub fn get_record(&self, id: ComponentId, archetype: ArchetypeId) -> Option<&ArchetypeRecord> {
+        self.get(id)?.get(archetype)
+    }
+
+    /// Adds `archetype` to the record of `id`.
+    ///
+    /// # Panics
+    /// If the record already lists `archetype` or an archetype with a greater id.
+    pub(crate) fn insert(
+        &mut self,
+        id: ComponentId,
+        archetype: ArchetypeId,
+        record: ArchetypeRecord,
+    ) {
+        let component_record = self.records.get_or_insert_with(id, Default::default);
+        assert!(
+            component_record
+                .archetypes
+                .last()
+                .is_none_or(|&last| last < archetype),
+            "archetypes must be added to the component index in id order"
+        );
+        component_record.archetypes.push(archetype);
+        component_record.records.push(record);
+    }
+
+    /// Removes `archetype` from the record of `id`, and removes the record if it becomes empty.
+    pub(crate) fn remove_archetype(&mut self, id: ComponentId, archetype: ArchetypeId) {
+        let Some(component_record) = self.records.get_mut(id) else {
+            return;
+        };
+        if let Ok(position) = component_record.archetypes.binary_search(&archetype) {
+            component_record.archetypes.remove(position);
+            component_record.records.remove(position);
+        }
+        if component_record.archetypes.is_empty() {
+            self.records.remove(id);
+        }
+    }
+
+    /// Removes and returns the record of `id`.
+    pub(crate) fn remove(&mut self, id: ComponentId) -> Option<ComponentRecord> {
+        self.records.remove(id)
+    }
+}
+
+/// The archetypes that match one id, in [`ArchetypeId`] order. See [`ComponentIndex`].
+///
+/// A record is never empty: the index drops it when its last archetype is removed.
+#[derive(Debug, Default)]
+pub struct ComponentRecord {
+    archetypes: Vec<ArchetypeId>,
+    /// Parallel to `archetypes`.
+    records: Vec<ArchetypeRecord>,
+}
+
+impl ComponentRecord {
+    /// Returns the number of archetypes that match the id.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.archetypes.len()
+    }
+
+    /// Returns `true` if no archetype matches the id. This is never the case for a record in the
+    /// index.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.archetypes.is_empty()
+    }
+
+    /// Returns the archetypes that match the id, in ascending order.
+    #[inline]
+    pub fn archetypes(&self) -> &[ArchetypeId] {
+        &self.archetypes
+    }
+
+    /// Iterates over the archetypes that match the id, in ascending order, with where the id is
+    /// in each.
+    #[inline]
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (ArchetypeId, &ArchetypeRecord)> + '_ {
+        self.archetypes.iter().copied().zip(self.records.iter())
+    }
+
+    /// Returns where the id is in `archetype`, or `None` if `archetype` does not match it.
+    #[inline]
+    pub fn get(&self, archetype: ArchetypeId) -> Option<&ArchetypeRecord> {
+        let position = self.archetypes.binary_search(&archetype).ok()?;
+        self.records.get(position)
+    }
+
+    /// Returns the archetypes that match the id and were created at or after `generation`, in
+    /// ascending order.
+    #[inline]
+    pub fn since(&self, generation: ArchetypeGeneration) -> &[ArchetypeId] {
+        let start = self
+            .archetypes
+            .partition_point(|&archetype| archetype < generation.0);
+        &self.archetypes[start..]
+    }
+}
 
 /// The backing store of all [`Archetype`]s within a [`World`].
 ///
@@ -923,25 +1078,28 @@ pub struct Archetypes {
     pub(crate) by_component: ComponentIndex,
 }
 
-/// Metadata about how a component is stored in an [`Archetype`].
+/// Where an id is in an [`Archetype`]: one record of a [`ComponentRecord`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArchetypeRecord {
-    /// Index of the component in the archetype's [`Table`](crate::storage::Table),
-    /// or None if the component is a sparse set component or a wildcard.
-    #[expect(
-        dead_code,
-        reason = "Currently unused, but planned to be used to implement a component index to improve performance of fragmenting relations."
-    )]
-    pub(crate) column: Option<usize>,
-    /// The number of the archetype's components that the id matches: 1 for a component, and
-    /// the number of matched pairs for a wildcard.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Currently unused, but planned to be used to implement a component index to improve performance of fragmenting relations."
-        )
-    )]
-    pub(crate) count: u16,
+    column: Option<u32>,
+    count: u16,
+}
+
+impl ArchetypeRecord {
+    /// Returns the index of the id's column in the archetype's [`Table`](crate::storage::Table),
+    /// or for a wildcard the column of its first match. `None` if that component is stored in a
+    /// sparse set.
+    #[inline]
+    pub fn column(&self) -> Option<u32> {
+        self.column
+    }
+
+    /// Returns the number of the archetype's components that the id matches: 1 for a component
+    /// or a pair, and the number of matches for a wildcard.
+    #[inline]
+    pub fn count(&self) -> u16 {
+        self.count
+    }
 }
 
 impl Archetypes {
@@ -1111,14 +1269,38 @@ impl Archetypes {
         &self.by_component
     }
 
+    /// Removes `id` from the component index. If `id` is not a wildcard, also marks every
+    /// archetype that has it [`ArchetypeFlags::DEAD`] and removes those archetypes from the
+    /// index. No entity may be in such an archetype.
+    pub(crate) fn retire_component(&mut self, id: ComponentId, is_wildcard: bool) {
+        let Some(record) = self.by_component.remove(id) else {
+            return;
+        };
+        if is_wildcard {
+            return;
+        }
+        for archetype_id in record.archetypes {
+            let archetype = &mut self.archetypes[archetype_id.index()];
+            archetype.flags.insert(ArchetypeFlags::DEAD);
+            for &matched in archetype
+                .components()
+                .iter()
+                .chain(archetype.wildcards())
+                .chain([&WILDCARD])
+            {
+                self.by_component.remove_archetype(matched, archetype_id);
+            }
+        }
+    }
+
     pub(crate) fn update_flags(
         &mut self,
         component_id: ComponentId,
         flags: ArchetypeFlags,
         set: bool,
     ) {
-        if let Some(archetypes) = self.by_component.get(&component_id) {
-            for archetype_id in archetypes.keys() {
+        if let Some(record) = self.by_component.get(component_id) {
+            for archetype_id in record.archetypes() {
                 // SAFETY: the component index only contains valid archetype ids
                 self.archetypes
                     .get_mut(archetype_id.index())
@@ -1152,5 +1334,254 @@ impl IndexMut<ArchetypeId> for Archetypes {
     #[inline]
     fn index_mut(&mut self, index: ArchetypeId) -> &mut Self::Output {
         &mut self.archetypes[index.index()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{component::LOW_COMPONENT_IDS, prelude::*, world::World};
+
+    #[derive(Component)]
+    struct Eats;
+
+    #[derive(Component)]
+    #[component(storage = "SparseSet")]
+    struct SparseEats;
+
+    #[derive(Component)]
+    struct A;
+
+    #[derive(Component)]
+    struct B;
+
+    #[derive(Component)]
+    #[component(storage = "SparseSet")]
+    struct S;
+
+    /// Returns the column and count of the record of `id` for `archetype`.
+    fn record(world: &World, id: ComponentId, archetype: ArchetypeId) -> (Option<u32>, u16) {
+        let record = world
+            .archetypes()
+            .component_index()
+            .get_record(id, archetype)
+            .unwrap();
+        (record.column(), record.count())
+    }
+
+    /// Spawns an entity with `(R, apples)` and `(R, pears)`, the pairs registered in that order,
+    /// and returns the records of its archetype as in the [`ComponentIndex`] docs.
+    fn eats_apples_and_pears<R: Component>(
+        world: &mut World,
+        value: impl Fn() -> R,
+    ) -> [(Option<u32>, u16); 7] {
+        let eats = world.register_component::<R>();
+        let [apples, pears] = [world.spawn_empty().id(), world.spawn_empty().id()];
+        let eats_apples = world.register_pair(eats, apples);
+        let eats_pears = world.register_pair(eats, pears);
+        let entity = world
+            .spawn_empty()
+            .insert_pair(apples, value())
+            .insert_pair(pears, value())
+            .id();
+        let archetype = &world.archetypes()[world.entity(entity).archetype().id()];
+        assert_eq!(archetype.components(), &[eats_apples, eats_pears]);
+        let components = world.components();
+        let eats_any = components.relationship_wildcard(eats).unwrap();
+        let any_apples = components.target_wildcard(apples).unwrap();
+        let any_pears = components.target_wildcard(pears).unwrap();
+        // The archetype is in no other record.
+        assert_eq!(archetype.wildcards().len(), 4);
+        assert!(world
+            .archetypes()
+            .component_index()
+            .get_record(eats, archetype.id())
+            .is_none());
+        [
+            eats_apples,
+            eats_pears,
+            eats_any,
+            any_apples,
+            any_pears,
+            WILDCARD_PAIR,
+            WILDCARD,
+        ]
+        .map(|id| record(world, id, archetype.id()))
+    }
+
+    #[test]
+    fn records_of_wildcards_point_at_the_first_match() {
+        let mut world = World::new();
+        assert_eq!(
+            eats_apples_and_pears(&mut world, || Eats),
+            [
+                (Some(0), 1),
+                (Some(1), 1),
+                (Some(0), 2),
+                (Some(0), 1),
+                (Some(1), 1),
+                (Some(0), 2),
+                (Some(0), 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn records_of_sparse_set_pairs_have_no_column() {
+        let mut world = World::new();
+        assert_eq!(
+            eats_apples_and_pears(&mut world, || SparseEats),
+            [
+                (None, 1),
+                (None, 1),
+                (None, 2),
+                (None, 1),
+                (None, 1),
+                (None, 2),
+                (None, 2)
+            ]
+        );
+    }
+
+    #[test]
+    fn records_of_any_component_and_any_pair() {
+        let mut world = World::new();
+        world.register_component::<A>();
+        world.register_component::<B>();
+        let t = world.spawn_empty().id();
+        let table = world.spawn((A, B)).archetype().id();
+        let sparse = world.spawn(S).archetype().id();
+        let mixed = world
+            .spawn((A, S))
+            .insert_pair(t, SparseEats)
+            .insert_pair(t, Eats)
+            .archetype()
+            .id();
+
+        assert_eq!(record(&world, WILDCARD, table), (Some(0), 2));
+        assert_eq!(record(&world, WILDCARD, sparse), (None, 1));
+        assert_eq!(record(&world, WILDCARD, mixed), (Some(0), 4));
+        let index = world.archetypes().component_index();
+        assert!(index.get_record(WILDCARD_PAIR, table).is_none());
+        assert!(index.get_record(WILDCARD_PAIR, sparse).is_none());
+
+        // Table components come first, so the first pair is the table pair.
+        let eats_t = world.pair_id::<Eats>(t);
+        let archetype = &world.archetypes()[mixed];
+        let column = archetype
+            .table_components()
+            .position(|id| id == eats_t)
+            .unwrap();
+        assert_eq!(
+            record(&world, WILDCARD_PAIR, mixed),
+            (Some(column as u32), 2)
+        );
+    }
+
+    /// Asserts that the record of each id lists exactly the live archetypes that match it, in
+    /// ascending order.
+    fn assert_records_match(world: &World, ids: &[ComponentId]) {
+        let archetypes = world.archetypes();
+        for &id in ids {
+            let expected: Vec<ArchetypeId> = archetypes
+                .iter()
+                .filter(|archetype| {
+                    archetype.matches_id(id) && !archetype.flags().contains(ArchetypeFlags::DEAD)
+                })
+                .map(Archetype::id)
+                .collect();
+            let listed = archetypes
+                .component_index()
+                .get(id)
+                .map_or(&[][..], ComponentRecord::archetypes);
+            assert_eq!(listed, &expected[..]);
+            assert!(listed.windows(2).all(|pair| pair[0] < pair[1]));
+        }
+    }
+
+    #[test]
+    fn records_list_archetypes_in_ascending_order() {
+        let mut world = World::new();
+        let ids = [
+            world.register_component::<A>(),
+            world.register_component::<B>(),
+            world.register_component::<S>(),
+            world.register_component::<Eats>(),
+            WILDCARD,
+            WILDCARD_PAIR,
+        ];
+        let targets: Vec<Entity> = (0..4).map(|_| world.spawn_empty().id()).collect();
+        // Archetypes are created in an order unrelated to the components they share.
+        for i in [5_usize, 2, 7, 0, 3, 6, 1, 4] {
+            let mut entity = world.spawn_empty();
+            if i & 1 != 0 {
+                entity.insert(A);
+            }
+            if i & 2 != 0 {
+                entity.insert(B);
+            }
+            if i & 4 != 0 {
+                entity.insert(S);
+            }
+            entity.insert_pair(targets[i % targets.len()], Eats);
+        }
+        let mut wildcards: Vec<ComponentId> = targets
+            .iter()
+            .map(|&t| world.components().target_wildcard(t).unwrap())
+            .collect();
+        wildcards.push(world.components().relationship_wildcard(ids[3]).unwrap());
+        assert_records_match(&world, &ids);
+        assert_records_match(&world, &wildcards);
+
+        // Removing archetypes keeps the order.
+        world.despawn(targets[1]);
+        assert_records_match(&world, &ids);
+    }
+
+    #[test]
+    fn since_returns_the_new_archetypes() {
+        let mut world = World::new();
+        let a = world.register_component::<A>();
+        let old = world.spawn(A).archetype().id();
+        let generation = world.archetypes().generation();
+        world.spawn(B);
+        let new = [
+            world.spawn((A, B)).archetype().id(),
+            world.spawn((A, S)).archetype().id(),
+        ];
+
+        let record = world.archetypes().component_index().get(a).unwrap();
+        assert_eq!(record.since(generation), &new);
+        assert_eq!(
+            record.since(ArchetypeGeneration::initial()),
+            &[old, new[0], new[1]]
+        );
+        assert!(record.since(world.archetypes().generation()).is_empty());
+    }
+
+    #[test]
+    fn records_are_kept_apart_by_generation() {
+        // A high id, whose entity index can be reused with a new generation once it is freed.
+        let index = crate::entity::EntityIndex::from_raw_u32(LOW_COMPONENT_IDS + 1).unwrap();
+        let generation = crate::entity::EntityGeneration::FIRST;
+        let [old, new] = [generation, generation.after_versions(1)].map(|generation| {
+            ComponentId::from_entity_unchecked(Entity::from_index_and_generation(index, generation))
+        });
+        let record = ArchetypeRecord {
+            column: None,
+            count: 1,
+        };
+        let mut component_index = ComponentIndex::default();
+        component_index.insert(old, ArchetypeId::new(1), record);
+        assert!(component_index.get(new).is_none());
+
+        component_index.remove_archetype(old, ArchetypeId::new(1));
+        assert!(!component_index.contains(old));
+        component_index.insert(new, ArchetypeId::new(2), record);
+        assert!(component_index.get(old).is_none());
+        assert_eq!(
+            component_index.get(new).unwrap().archetypes(),
+            &[ArchetypeId::new(2)]
+        );
     }
 }

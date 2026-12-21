@@ -759,37 +759,29 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
                 }
             }
         } else {
-            // if there are required components, we can optimize by only iterating through archetypes
-            // that contain at least one of the required components
-            let potential_archetypes = self
-                .component_access
-                .required
-                .iter()
-                .filter_map(|component_id| {
-                    world
-                        .archetypes()
-                        .component_index()
-                        .get(&component_id)
-                        .map(|index| index.keys())
-                })
-                // select the component with the fewest archetypes
-                .min_by_key(ExactSizeIterator::len);
-            if let Some(archetypes) = potential_archetypes {
-                for archetype_id in archetypes {
-                    // exclude archetypes that have already been processed
-                    if archetype_id < &self.archetype_generation.0 {
-                        continue;
-                    }
-                    // SAFETY: get_potential_archetypes only returns archetype ids that are valid for the world
-                    let archetype = &world.archetypes()[*archetype_id];
-                    // SAFETY: The validate_world call ensures that the world is the same the QueryState
-                    // was initialized from.
-                    unsafe {
-                        self.new_archetype(archetype);
-                    }
+            let archetypes = world.archetypes();
+            let old_generation =
+                core::mem::replace(&mut self.archetype_generation, archetypes.generation());
+            // Only the new archetypes of the required id with the fewest of them can match. If a
+            // required id has no record, no archetype has it, so none can match.
+            let index = archetypes.component_index();
+            let mut candidates: Option<&[ArchetypeId]> = None;
+            for component_id in self.component_access.required.iter() {
+                let Some(record) = index.get(component_id) else {
+                    return;
+                };
+                let new = record.since(old_generation);
+                if candidates.is_none_or(|candidates| new.len() < candidates.len()) {
+                    candidates = Some(new);
                 }
             }
-            self.archetype_generation = world.archetypes().generation();
+            for &archetype_id in candidates.unwrap_or_default() {
+                // SAFETY: The validate_world call ensures that the world is the same the QueryState
+                // was initialized from.
+                unsafe {
+                    self.new_archetype(&archetypes[archetype_id]);
+                }
+            }
         }
     }
 
@@ -2507,7 +2499,7 @@ impl<R: ReadOnlyQueryData + 'static, F: QueryFilter> ErasedQueryState<R, F> {
 #[cfg(test)]
 mod tests {
     use crate::{
-        component::Component,
+        component::{Component, WILDCARD},
         entity_disabling::DefaultQueryFilters,
         prelude::*,
         system::{QueryLens, RunSystemOnce},
@@ -3027,5 +3019,62 @@ mod tests {
         // But only if the original query was dense
         assert!(!query.is_dense);
         assert_eq!(1, query.query(&world).count());
+    }
+
+    #[test]
+    fn updated_query_matches_like_a_new_one() {
+        let mut world = World::new();
+        world.spawn((A(0), B(0)));
+        let mut query = world.query::<(Entity, &A)>();
+        // New archetypes with `A`, in an order unrelated to their components, and one without.
+        world.spawn((A(1), C(0)));
+        world.spawn(B(1));
+        world.spawn(A(2));
+        world.spawn((A(3), B(2), C(1)));
+        query.update_archetypes(&world);
+
+        let mut new_query = world.query::<(Entity, &A)>();
+        assert_eq!(query.matched_archetypes, new_query.matched_archetypes);
+        assert_eq!(
+            query.iter(&world).collect::<alloc::vec::Vec<_>>(),
+            new_query.iter(&world).collect::<alloc::vec::Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn query_for_a_component_no_archetype_has_matches_nothing() {
+        let mut world = World::new();
+        world.register_component::<D>();
+        world.spawn(A(0));
+        let mut query = world.query_filtered::<&A, With<D>>();
+        world.spawn((A(1), B(0)));
+        query.update_archetypes(&world);
+        assert!(query.matched_archetypes.is_clear());
+
+        world.spawn((A(2), D));
+        assert_eq!(query.iter(&world).count(), 1);
+    }
+
+    #[test]
+    fn wildcard_queries_match_new_archetypes() {
+        let mut world = World::new();
+        let rel = world.register_component::<D>();
+        let t = world.spawn_empty().id();
+        world.spawn(A(0)).insert_pair(t, D);
+        let any_target = world.components().relationship_wildcard(rel).unwrap();
+        let mut with_any_target = QueryBuilder::<Entity>::new(&mut world)
+            .with_id(any_target)
+            .build();
+        let mut with_any = QueryBuilder::<Entity>::new(&mut world)
+            .with_id(WILDCARD)
+            .build();
+        assert_eq!(with_any_target.iter(&world).count(), 1);
+        let before = with_any.iter(&world).count();
+
+        let t2 = world.spawn_empty().id();
+        world.spawn(B(0)).insert_pair(t2, D);
+        world.spawn(C(0));
+        assert_eq!(with_any_target.iter(&world).count(), 2);
+        assert_eq!(with_any.iter(&world).count(), before + 2);
     }
 }
