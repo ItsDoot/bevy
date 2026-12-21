@@ -2,17 +2,40 @@
 
 use crate::component::ComponentId;
 
+/// The number of component ids in the low range.
+///
+/// Component ids below this value are stored densely: in bitsets, in arrays indexed by id,
+/// and in per-table lookup arrays. Components registered after the low range is used up
+/// still work, but each lookup costs a hash or a binary search instead of an array index.
+///
+/// Building with `--cfg bevy_ecs_force_high_component_ids` shrinks the low range to 16 ids, which
+/// covers the builtin components, so that every user component takes the slower path.
+/// This is for testing.
+pub const LOW_COMPONENT_ID_LIMIT: u32 = if cfg!(bevy_ecs_force_high_component_ids) {
+    FIRST_USER_COMPONENT
+} else {
+    256
+};
+
+/// The first low component id available to components outside of `bevy_ecs`.
+///
+/// Ids below this value are reserved for the builtin components in this module,
+/// with some additional headroom.
+pub const FIRST_USER_COMPONENT: u32 = 16;
+
+/// [`ComponentId`] of the [`IsComponent`](crate::component::IsComponent) component that marks component entities.
+pub const IS_COMPONENT: ComponentId = ComponentId::from_low_index(0);
 /// [`ComponentId`] of the [`Add`](crate::lifecycle::Add) component used in lifecycle observers.
-pub const ADD: ComponentId = ComponentId::new(0);
+pub const ADD: ComponentId = ComponentId::from_low_index(1);
 /// [`ComponentId`] of the [`Insert`](crate::lifecycle::Insert) component used in lifecycle observers.
-pub const INSERT: ComponentId = ComponentId::new(1);
+pub const INSERT: ComponentId = ComponentId::from_low_index(2);
 /// [`ComponentId`] of the [`Discard`](crate::lifecycle::Discard) component used in lifecycle observers.
-pub const DISCARD: ComponentId = ComponentId::new(2);
+pub const DISCARD: ComponentId = ComponentId::from_low_index(3);
 /// [`ComponentId`] of the [`Remove`](crate::lifecycle::Remove) component used in lifecycle observers.
-pub const REMOVE: ComponentId = ComponentId::new(3);
+pub const REMOVE: ComponentId = ComponentId::from_low_index(4);
 /// [`ComponentId`] of the [`Despawn`](crate::lifecycle::Despawn) component used in lifecycle observers.
-pub const DESPAWN: ComponentId = ComponentId::new(4);
+pub const DESPAWN: ComponentId = ComponentId::from_low_index(5);
 /// [`ComponentId`] of the [`IsResource`](crate::resource::IsResource) component used to mark entities with resources.
-pub const IS_RESOURCE: ComponentId = ComponentId::new(5);
+pub const IS_RESOURCE: ComponentId = ComponentId::from_low_index(6);
 /// [`ComponentId`] of the [`ArchetypeCreated`](crate::archetype::ArchetypeCreated) component used as an observer event key.
-pub(crate) const ARCHETYPE_CREATED: ComponentId = ComponentId::new(6);
+pub(crate) const ARCHETYPE_CREATED: ComponentId = ComponentId::from_low_index(7);

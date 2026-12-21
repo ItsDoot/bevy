@@ -49,6 +49,10 @@ impl SystemAccess {
     /// # Errors
     ///
     /// If `self` is not compatible with `other`, this will return an [`Err`] wrapping `other`.
+    #[expect(
+        clippy::result_large_err,
+        reason = "This returns the input parameter, and we expect it to be inlined."
+    )]
     pub fn try_extend(&mut self, other: Self) -> Result<(), Self> {
         if !self.is_compatible(&other) {
             return Err(other);
@@ -70,6 +74,10 @@ impl SystemAccess {
     /// [`None`]: SystemAccess::None
     /// [`Shared`]: SystemAccess::Shared
     /// [`Exclusive`]: SystemAccess::Exclusive
+    #[expect(
+        clippy::result_large_err,
+        reason = "This forwards `try_extend`, and we expect it to be inlined."
+    )]
     pub fn try_extend_exclusive(&mut self) -> Result<(), Self> {
         self.try_extend(Self::Exclusive)
     }
@@ -91,6 +99,10 @@ impl SystemAccess {
     /// [`Components`]: crate::component::Components
     /// [`Shared`]: SystemAccess::Shared
     /// [`Exclusive`]: SystemAccess::Exclusive
+    #[expect(
+        clippy::result_large_err,
+        reason = "This forwards `try_extend`, and we expect it to be inlined."
+    )]
     pub fn try_extend_metadata(&mut self) -> Result<(), Self> {
         self.try_extend(Self::Shared(FilteredAccessSet::new()))
     }
@@ -106,6 +118,10 @@ impl SystemAccess {
     /// If `self` is not compatible with `other`, this will return an [`Err`] with a [`Shared`] wrapping `other`.
     ///
     /// [`Shared`]: SystemAccess::Shared
+    #[expect(
+        clippy::result_large_err,
+        reason = "This returns the input parameter, and we expect it to be inlined."
+    )]
     pub fn try_extend_single(&mut self, other: FilteredAccess) -> Result<(), Self> {
         if let Self::None = self {
             *self = Self::Shared(FilteredAccessSet::new());

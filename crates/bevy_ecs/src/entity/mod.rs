@@ -784,9 +784,20 @@ pub struct EntityAllocator {
 }
 
 impl EntityAllocator {
-    /// Restarts the allocator.
-    pub(crate) fn restart(&mut self) {
-        self.inner = remote_allocator::Allocator::new();
+    /// Allocates an [`Entity`] for a new component id.
+    ///
+    /// This takes an index in the low range while any remain (see
+    /// [`LOW_COMPONENT_ID_LIMIT`](crate::component::LOW_COMPONENT_ID_LIMIT)), and otherwise allocates
+    /// a normal entity, as [`alloc`](Self::alloc) does. Low indices are never freed.
+    #[inline]
+    pub(crate) fn alloc_component_id(&self) -> Entity {
+        self.inner.alloc_component_id()
+    }
+
+    /// Marks every low index below `index` as allocated, so that
+    /// [`alloc_component_id`](Self::alloc_component_id) does not give them out.
+    pub(crate) fn reserve_low_until(&mut self, index: u32) {
+        self.inner.reserve_low_until(index);
     }
 
     /// Builds a new remote allocator that hooks into this [`EntityAllocator`].
@@ -805,6 +816,9 @@ impl EntityAllocator {
     /// Freeing an [`Entity`] such that one [`EntityIndex`] is in the allocator in multiple places can cause panics when spawning the allocated entity.
     /// Additionally, to differentiate versions of an [`Entity`], updating the [`EntityGeneration`] before freeing is a good idea
     /// (but not strictly necessary if you don't mind [`Entity`] id aliasing.)
+    ///
+    /// Entities whose index is below [`LOW_COMPONENT_IDS`](crate::component::LOW_COMPONENT_IDS)
+    /// belong to component ids, which are never reused, so freeing them does nothing.
     pub fn free(&mut self, freed: Entity) {
         self.inner.free(freed);
     }

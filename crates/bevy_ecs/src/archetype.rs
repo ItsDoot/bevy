@@ -21,11 +21,14 @@
 
 use crate::{
     bundle::BundleId,
-    component::{ComponentId, Components, RequiredComponentConstructor, StorageType},
+    component::{
+        ComponentId, Components, DenseComponentMap, ImmutableDenseComponentMap,
+        RequiredComponentConstructor, StorageType,
+    },
     entity::{Entity, EntityLocation},
     event::{Event, EventKey},
     observer::Observers,
-    storage::{ImmutableSparseSet, SparseArray, SparseSet, TableId, TableRow},
+    storage::{SparseArray, TableId, TableRow},
 };
 use alloc::{boxed::Box, vec::Vec};
 use bevy_platform::collections::{hash_map::Entry, HashMap};
@@ -214,6 +217,12 @@ pub struct Edges {
 }
 
 impl Edges {
+    /// Forgets the cached result of inserting the bundle `bundle_id` into the source archetype.
+    #[inline]
+    pub(crate) fn forget_bundle_insert(&mut self, bundle_id: BundleId) {
+        self.insert_bundle.remove(bundle_id);
+    }
+
     /// Checks the cache for the target archetype when inserting a bundle into the
     /// source archetype.
     ///
@@ -375,6 +384,8 @@ bitflags::bitflags! {
         const ON_DISCARD_OBSERVER = (1 << 7);
         const ON_REMOVE_OBSERVER = (1 << 8);
         const ON_DESPAWN_OBSERVER = (1 << 9);
+        /// The archetype contains a component that was unregistered, so it stays empty.
+        const DEAD = (1 << 10);
     }
 }
 
@@ -389,7 +400,7 @@ pub struct Archetype {
     table_id: TableId,
     edges: Edges,
     entities: Vec<ArchetypeEntity>,
-    components: ImmutableSparseSet<ComponentId, ArchetypeComponentInfo>,
+    components: ImmutableDenseComponentMap<ArchetypeComponentInfo>,
     pub(crate) flags: ArchetypeFlags,
 }
 
@@ -407,7 +418,7 @@ impl Archetype {
         let (min_table, _) = table_components.size_hint();
         let (min_sparse, _) = sparse_set_components.size_hint();
         let mut flags = ArchetypeFlags::empty();
-        let mut archetype_components = SparseSet::with_capacity(min_table + min_sparse);
+        let mut archetype_components = DenseComponentMap::with_capacity(min_table + min_sparse);
         for (idx, component_id) in table_components.enumerate() {
             // SAFETY: We are creating an archetype that includes this component so it must exist
             let info = unsafe { components.get_info_unchecked(component_id) };
@@ -511,7 +522,7 @@ impl Archetype {
         self.components
             .iter()
             .filter(|(_, component)| component.storage_type == StorageType::Table)
-            .map(|(id, _)| *id)
+            .map(|(id, _)| id)
     }
 
     /// Gets an iterator of all of the components stored in [`ComponentSparseSet`]s.
@@ -524,7 +535,7 @@ impl Archetype {
         self.components
             .iter()
             .filter(|(_, component)| component.storage_type == StorageType::SparseSet)
-            .map(|(id, _)| *id)
+            .map(|(id, _)| id)
     }
 
     /// Returns a slice of all of the components in the archetype.
@@ -677,11 +688,6 @@ impl Archetype {
         self.components
             .get(component_id)
             .map(|info| info.storage_type)
-    }
-
-    /// Clears all entities from the archetype.
-    pub(crate) fn clear_entities(&mut self) {
-        self.entities.clear();
     }
 
     /// Returns true if any of the components in this archetype have `on_add` hooks
@@ -960,11 +966,43 @@ impl Archetypes {
         }
     }
 
-    /// Clears all entities from all archetypes.
-    pub(crate) fn clear_entities(&mut self) {
-        for archetype in &mut self.archetypes {
-            archetype.clear_entities();
+    /// Forgets the cached results of inserting each of `bundle_ids` into any archetype.
+    pub(crate) fn forget_bundle_inserts(&mut self, bundle_ids: &[BundleId]) {
+        if bundle_ids.is_empty() {
+            return;
         }
+        for archetype in &mut self.archetypes {
+            for &bundle_id in bundle_ids {
+                archetype.edges_mut().forget_bundle_insert(bundle_id);
+            }
+        }
+    }
+
+    /// Removes the archetypes with the unregistered component `id` from the lookups, marks
+    /// them [`ArchetypeFlags::DEAD`] and frees their entity lists, so a component that later gets
+    /// the same id gets new archetypes. Their slots stay, so their [`ArchetypeId`]s remain valid.
+    ///
+    /// No entity may have `id`.
+    pub(crate) fn remove_component(&mut self, id: ComponentId) {
+        let Some(dead) = self.by_component.remove(&id) else {
+            return;
+        };
+        for &archetype_id in dead.keys() {
+            let archetype = &mut self.archetypes[archetype_id.index()];
+            debug_assert!(archetype.is_empty());
+            archetype.flags.insert(ArchetypeFlags::DEAD);
+            archetype.shrink_to(0);
+            for component in archetype.components() {
+                if let Some(archetypes) = self.by_component.get_mut(component) {
+                    archetypes.remove(&archetype_id);
+                    if archetypes.is_empty() {
+                        self.by_component.remove(component);
+                    }
+                }
+            }
+        }
+        self.by_components
+            .retain(|_, archetype_id| !dead.contains_key(archetype_id));
     }
 
     /// Get the component index

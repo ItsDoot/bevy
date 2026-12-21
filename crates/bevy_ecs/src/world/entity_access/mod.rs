@@ -677,7 +677,7 @@ mod tests {
     #[test]
     #[should_panic]
     fn ref_incompatible_with_resource_mut() {
-        fn borrow_system(_: Query<EntityRef>, _: ResMut<R>) {}
+        fn borrow_system(_: Query<EntityRef, Allow<crate::component::IsComponent>>, _: ResMut<R>) {}
 
         assert_is_system(borrow_system);
     }
@@ -715,7 +715,8 @@ mod tests {
     #[test]
     #[should_panic]
     fn mut_incompatible_with_resource() {
-        fn borrow_mut_system(_: Res<R>, _: Query<EntityMut>) {}
+        fn borrow_mut_system(_: Res<R>, _: Query<EntityMut, Allow<crate::component::IsComponent>>) {
+        }
 
         assert_is_system(borrow_mut_system);
     }
@@ -723,7 +724,11 @@ mod tests {
     #[test]
     #[should_panic]
     fn mut_incompatible_with_resource_mut() {
-        fn borrow_mut_system(_: ResMut<R>, _: Query<EntityMut>) {}
+        fn borrow_mut_system(
+            _: ResMut<R>,
+            _: Query<EntityMut, Allow<crate::component::IsComponent>>,
+        ) {
+        }
 
         assert_is_system(borrow_mut_system);
     }

@@ -8,7 +8,7 @@ use anyhow::{anyhow, Result as AnyhowResult};
 use bevy_dev_tools::schedule_data::serde::ScheduleData;
 use bevy_diagnostic::{DiagnosticPath, DiagnosticsStore};
 use bevy_ecs::{
-    component::ComponentId,
+    component::{ComponentId, OnDespawnComponent, IS_COMPONENT},
     entity::Entity,
     hierarchy::{ChildOf, Children},
     lifecycle::RemovedComponentEntity,
@@ -1497,6 +1497,9 @@ pub fn process_remote_remove_components_request(
 
     // Remove the components.
     let mut entity_world_mut = get_entity_mut(world, entity)?;
+    if component_ids.iter().any(|(_, id)| *id == IS_COMPONENT) {
+        check_can_unregister(&entity_world_mut)?;
+    }
     for (_, component_id) in component_ids.iter() {
         entity_world_mut.remove_by_id(*component_id);
     }
@@ -1533,7 +1536,9 @@ pub fn process_remote_despawn_entity_request(
 ) -> BrpResult {
     let BrpDespawnEntityParams { entity } = parse_some(params)?;
 
-    get_entity_mut(world, entity)?.despawn();
+    let entity_world_mut = get_entity_mut(world, entity)?;
+    check_can_unregister(&entity_world_mut)?;
+    entity_world_mut.despawn();
 
     Ok(Value::Null)
 }
@@ -1651,11 +1656,11 @@ pub fn process_remote_list_components_watching_request(
 
     for (component_id, events) in world.removed_components().iter() {
         let cursor = removal_cursors
-            .entry(*component_id)
+            .entry(component_id)
             .or_insert_with(|| events.get_cursor());
         for event in cursor.read(events) {
             if Entity::from(event.clone()) == entity {
-                let Some(component_info) = world.components().get_info(*component_id) else {
+                let Some(component_info) = world.components().get_info(component_id) else {
                     continue;
                 };
                 response.removed.push(component_info.name().to_string());
@@ -2102,6 +2107,20 @@ fn get_entity(world: &World, entity: Entity) -> Result<EntityRef<'_>, BrpError> 
         .map_err(|_| BrpError::entity_not_found(entity))
 }
 
+/// Returns an error if `entity` is the entity of a registered component that cannot be
+/// unregistered, so that despawning it or removing `IsComponent` from it would panic.
+fn check_can_unregister(entity: &EntityWorldMut) -> Result<(), BrpError> {
+    let id = entity.id();
+    if entity.world().components().id_of(id).is_some()
+        && entity.get::<OnDespawnComponent>() != Some(&OnDespawnComponent::Remove)
+    {
+        return Err(BrpError::component_error(format!(
+            "Entity {id} is the entity of a registered component, which cannot be unregistered"
+        )));
+    }
+    Ok(())
+}
+
 /// Mutably retrieves an entity from the [`World`], returning an error if the
 /// entity isn't present.
 fn get_entity_mut(world: &mut World, entity: Entity) -> Result<EntityWorldMut<'_>, BrpError> {
@@ -2311,8 +2330,7 @@ fn get_resource_entity_pair(
         .get_id(type_id)
         .ok_or(anyhow!("Resource not registered: `{}`", resource_path))?;
     let entity = world
-        .resource_entities()
-        .get(component_id)
+        .resource_entity_by_id(component_id)
         .ok_or(anyhow!("Resource entity does not exist."))?;
     Ok((entity, component_id))
 }
@@ -2355,6 +2373,17 @@ mod tests {
     };
     use bevy_reflect::Reflect;
     use serde_json::Value::Null;
+
+    #[test]
+    fn despawning_a_component_entity_is_an_error() {
+        let mut world = World::new();
+        let entity = world.register_component::<Name>().entity();
+        let params = serde_json::to_value(BrpDespawnEntityParams { entity }).unwrap();
+        let error = process_remote_despawn_entity_request(In(Some(params)), &mut world)
+            .expect_err("a component entity cannot be despawned");
+        assert_eq!(error.code, error_codes::COMPONENT_ERROR);
+        assert!(world.get_entity(entity).is_ok());
+    }
 
     #[test]
     fn insert_reflect_only_component() {

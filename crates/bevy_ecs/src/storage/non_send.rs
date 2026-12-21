@@ -1,7 +1,7 @@
 use crate::{
     change_detection::{CheckChangeTicks, ComponentTickCells, ComponentTicks, MaybeLocation, Tick},
-    component::{ComponentId, Components},
-    storage::{blob_array::BlobArray, SparseSet},
+    component::{ComponentId, Components, DenseComponentMap},
+    storage::blob_array::BlobArray,
 };
 use bevy_ptr::{OwningPtr, Ptr};
 use bevy_utils::prelude::DebugName;
@@ -253,10 +253,15 @@ impl NonSendData {
 /// [`World`]: crate::world::World
 #[derive(Default)]
 pub struct NonSends {
-    non_sends: SparseSet<ComponentId, NonSendData>,
+    non_sends: DenseComponentMap<NonSendData>,
 }
 
 impl NonSends {
+    /// Drops the non-send storage of the unregistered component `id`.
+    pub(crate) fn remove(&mut self, id: ComponentId) {
+        self.non_sends.remove(id);
+    }
+
     /// The total amount of `!Send` data stored in the [`World`]
     ///
     /// [`World`]: crate::world::World
@@ -267,7 +272,7 @@ impl NonSends {
 
     /// Iterate over all non send data that have been initialized, i.e. given a [`ComponentId`]
     pub fn iter(&self) -> impl Iterator<Item = (ComponentId, &NonSendData)> {
-        self.non_sends.iter().map(|(id, data)| (*id, data))
+        self.non_sends.iter()
     }
 
     /// Returns true if there is no `!Send` data stored in the [`World`],

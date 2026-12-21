@@ -5,7 +5,7 @@ use crate::{DynamicEntity, DynamicWorld, WorldFilter};
 use alloc::collections::BTreeMap;
 use bevy_ecs::resource::IS_RESOURCE;
 use bevy_ecs::{
-    component::{Component, ComponentId},
+    component::{Component, ComponentId, IS_COMPONENT},
     entity_disabling::DefaultQueryFilters,
     prelude::Entity,
     reflect::{ReflectComponent, ReflectResource},
@@ -302,7 +302,10 @@ impl<'w> DynamicWorldBuilder<'w> {
             };
 
             let original_entity = self.original_world.entity(entity);
-            if original_entity.contains_id(IS_RESOURCE) {
+            // Resources are extracted separately, and component entities belong to the world
+            // that registered the component.
+            if original_entity.contains_id(IS_RESOURCE) || original_entity.contains_id(IS_COMPONENT)
+            {
                 continue;
             }
 
@@ -377,7 +380,7 @@ impl<'w> DynamicWorldBuilder<'w> {
             .components()
             .get_valid_id(TypeId::of::<DefaultQueryFilters>());
 
-        for (component_id, entity) in self.original_world.resource_entities().iter() {
+        for component_id in self.original_world.resource_ids() {
             if Some(component_id) == original_world_dqf_id {
                 continue;
             }
@@ -400,7 +403,7 @@ impl<'w> DynamicWorldBuilder<'w> {
                 type_registration.data::<ReflectResource>()?;
                 let component = type_registration
                     .data::<ReflectComponent>()?
-                    .reflect(self.original_world.entity(entity))?;
+                    .reflect(self.original_world.entity(component_id.entity()))?;
 
                 let component =
                     clone_reflect_value(component.as_partial_reflect(), type_registration);

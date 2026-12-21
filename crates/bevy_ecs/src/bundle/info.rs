@@ -117,32 +117,21 @@ impl BundleInfo {
             panic!("Bundle {bundle_type_name} has duplicate components: {names:?}");
         }
 
-        let mut depth_first_components = IndexMap::<_, _, FixedHasher>::default();
         for &component_id in &component_ids {
             // SAFETY: caller has verified that all ids are valid
             let info = unsafe { components.get_info_unchecked(component_id) };
-
-            for (&required_id, required_component) in &info.required_components().all {
-                depth_first_components
-                    .entry(required_id)
-                    .or_insert_with(|| required_component.clone());
-            }
-
             storages.prepare_component(component_id, info);
         }
 
-        let required_components = depth_first_components
-            .into_iter()
-            .filter(|&(required_id, _)| !explicit_component_ids.contains(&required_id))
-            .inspect(|&(required_id, _)| {
-                // SAFETY: These ids came out of the passed `components`, so they must be valid.
-                storages.prepare_component(required_id, unsafe {
-                    components.get_info_unchecked(required_id)
-                });
-                component_ids.push(required_id);
-            })
-            .map(|(_, required_component)| required_component.constructor)
-            .collect::<Box<_>>();
+        // SAFETY: the caller ensures that every id is valid.
+        let required_components = unsafe {
+            Self::push_required_components(
+                storages,
+                components,
+                &explicit_component_ids,
+                &mut component_ids,
+            )
+        };
 
         // SAFETY: The caller ensures that component_ids:
         // - is valid for the associated world
@@ -153,6 +142,43 @@ impl BundleInfo {
             contributed_component_ids: component_ids.into(),
             required_component_constructors: required_components,
         }
+    }
+
+    /// Appends to `component_ids` the components that `explicit_component_ids` require and do not
+    /// contain, in depth-first order, prepares their storage, and returns their constructors.
+    ///
+    /// # Safety
+    ///
+    /// Every id in `explicit_component_ids` must be valid in `components`.
+    unsafe fn push_required_components(
+        storages: &mut Storages,
+        components: &Components,
+        explicit_component_ids: &IndexSet<ComponentId, FixedHasher>,
+        component_ids: &mut Vec<ComponentId>,
+    ) -> Box<[RequiredComponentConstructor]> {
+        let mut depth_first_components = IndexMap::<_, _, FixedHasher>::default();
+        for &component_id in explicit_component_ids {
+            // SAFETY: the caller ensures that every explicit id is valid.
+            let info = unsafe { components.get_info_unchecked(component_id) };
+            for (&required_id, required_component) in &info.required_components().all {
+                depth_first_components
+                    .entry(required_id)
+                    .or_insert_with(|| required_component.clone());
+            }
+        }
+
+        depth_first_components
+            .into_iter()
+            .filter(|&(required_id, _)| !explicit_component_ids.contains(&required_id))
+            .inspect(|&(required_id, _)| {
+                // SAFETY: These ids came out of the passed `components`, so they must be valid.
+                storages.prepare_component(required_id, unsafe {
+                    components.get_info_unchecked(required_id)
+                });
+                component_ids.push(required_id);
+            })
+            .map(|(_, required_component)| required_component.constructor)
+            .collect()
     }
 
     /// Returns a value identifying the associated [`Bundle`] type.
@@ -419,6 +445,77 @@ impl Bundles {
     /// Iterate over [`BundleInfo`].
     pub fn iter(&self) -> impl Iterator<Item = &BundleInfo> {
         self.bundle_infos.iter()
+    }
+
+    /// Forgets the cached static, dynamic and contributed bundles that contain the unregistered
+    /// component `id`, so that no later lookup finds them.
+    pub(crate) fn forget_component(&mut self, id: ComponentId) {
+        if let Some(bundle_id) = self.dynamic_component_bundle_ids.remove(&id) {
+            self.dynamic_component_storages.remove(&bundle_id);
+        }
+        let storages = &mut self.dynamic_bundle_storages;
+        self.dynamic_bundle_ids.retain(|ids, bundle_id| {
+            let keep = !ids.contains(&id);
+            if !keep {
+                storages.remove(bundle_id);
+            }
+            keep
+        });
+        let bundle_infos = &self.bundle_infos;
+        self.bundle_ids.retain(|_, bundle_id| {
+            !bundle_infos[bundle_id.index()]
+                .explicit_components()
+                .contains(&id)
+        });
+        self.contributed_bundle_ids.retain(|_, bundle_id| {
+            !bundle_infos[bundle_id.index()]
+                .contributed_component_ids
+                .contains(&id)
+        });
+    }
+
+    /// Recomputes the required components of every bundle that required the unregistered
+    /// component `id`, and returns their ids. The insert edges cached for them are stale.
+    ///
+    /// The components of `components` must already have stopped requiring `id`.
+    pub(crate) fn rebuild_requiring(
+        &mut self,
+        id: ComponentId,
+        storages: &mut Storages,
+        components: &Components,
+    ) -> Vec<BundleId> {
+        let mut rebuilt = Vec::new();
+        for bundle_info in &mut self.bundle_infos {
+            // A bundle with an unregistered explicit component was forgotten when that component
+            // was unregistered, so nothing uses it again.
+            if !bundle_info.required_components().contains(&id)
+                || bundle_info
+                    .iter_explicit_components()
+                    .any(|explicit| components.get_info(explicit).is_none())
+            {
+                continue;
+            }
+            let mut component_ids = bundle_info.explicit_components().to_vec();
+            let explicit_component_ids = component_ids
+                .iter()
+                .copied()
+                .collect::<IndexSet<_, FixedHasher>>();
+            // SAFETY: every explicit component was just checked to be registered.
+            let required_component_constructors = unsafe {
+                BundleInfo::push_required_components(
+                    storages,
+                    components,
+                    &explicit_component_ids,
+                    &mut component_ids,
+                )
+            };
+            // The explicit components keep their order, so the bundle still writes them in the
+            // order of its source type.
+            bundle_info.contributed_component_ids = component_ids.into();
+            bundle_info.required_component_constructors = required_component_constructors;
+            rebuilt.push(bundle_info.id);
+        }
+        rebuilt
     }
 
     /// Gets the metadata associated with a specific type of bundle.

@@ -1,9 +1,13 @@
 use crate::world::unsafe_world_cell::UnsafeWorldCell;
-use crate::{component::ComponentId, resource::IS_RESOURCE};
+use crate::{
+    component::{ComponentId, IS_COMPONENT},
+    resource::IS_RESOURCE,
+};
 use alloc::{format, string::String, vec, vec::Vec};
-use core::iter::FusedIterator;
-use core::mem;
+use core::cmp::Ordering;
+use core::iter::{Copied, FusedIterator};
 use core::{fmt, fmt::Debug};
+use core::{mem, slice};
 use derive_more::From;
 use fixedbitset::{Difference, FixedBitSet, Intersection, IntoOnes, Ones, Union};
 use thiserror::Error;
@@ -485,13 +489,24 @@ impl Access {
     /// # Examples
     ///
     /// ```rust
+    /// # use bevy_ecs::prelude::*;
     /// # use bevy_ecs::query::{Access, ComponentAccessKind};
-    /// # use bevy_ecs::component::ComponentId;
+    /// # #[derive(Component)]
+    /// # struct A;
+    /// # #[derive(Component)]
+    /// # struct B;
+    /// # #[derive(Component)]
+    /// # struct C;
+    /// let mut world = World::new();
+    /// let a = world.register_component::<A>();
+    /// let b = world.register_component::<B>();
+    /// let c = world.register_component::<C>();
+    ///
     /// let mut access = Access::default();
     ///
-    /// access.add_read(ComponentId::new(1));
-    /// access.add_write(ComponentId::new(2));
-    /// access.add_archetypal(ComponentId::new(3));
+    /// access.add_read(a);
+    /// access.add_write(b);
+    /// access.add_archetypal(c);
     ///
     /// let result = access
     ///     .try_iter_access()
@@ -500,9 +515,9 @@ impl Access {
     /// assert_eq!(
     ///     result,
     ///     Ok(vec![
-    ///         ComponentAccessKind::Shared(ComponentId::new(1)),
-    ///         ComponentAccessKind::Exclusive(ComponentId::new(2)),
-    ///         ComponentAccessKind::Archetypal(ComponentId::new(3)),
+    ///         ComponentAccessKind::Shared(a),
+    ///         ComponentAccessKind::Exclusive(b),
+    ///         ComponentAccessKind::Archetypal(c),
     ///     ]),
     /// );
     /// ```
@@ -699,6 +714,29 @@ impl FilteredAccess {
             required: ComponentIdSet::default(),
             filter_sets: Vec::new(),
         }
+    }
+
+    /// Returns a `FilteredAccess` that reads the resource `id`.
+    pub fn resource_read(id: ComponentId) -> Self {
+        let mut filter = Self::default();
+        filter.add_read(id);
+        filter.and_with_resource_entity();
+        filter
+    }
+
+    /// Returns a `FilteredAccess` that writes the resource `id`.
+    pub fn resource_write(id: ComponentId) -> Self {
+        let mut filter = Self::default();
+        filter.add_write(id);
+        filter.and_with_resource_entity();
+        filter
+    }
+
+    /// Restricts this access to resource entities.
+    fn and_with_resource_entity(&mut self) {
+        self.and_with(IS_RESOURCE);
+        // A resource lives on the entity of its component.
+        self.and_with(IS_COMPONENT);
     }
 
     /// Returns a reference to the underlying unfiltered access.
@@ -1067,10 +1105,7 @@ impl FilteredAccessSet {
 
     /// Adds a read access to a resource to the set.
     pub fn add_resource_read(&mut self, index: ComponentId) {
-        let mut filter = FilteredAccess::default();
-        filter.add_read(index);
-        filter.and_with(IS_RESOURCE);
-        self.add(filter);
+        self.add(FilteredAccess::resource_read(index));
     }
 
     /// Adds a read access to a component to the set.
@@ -1089,10 +1124,7 @@ impl FilteredAccessSet {
 
     /// Adds a write access to a resource to the set.
     pub fn add_resource_write(&mut self, index: ComponentId) {
-        let mut filter = FilteredAccess::default();
-        filter.add_write(index);
-        filter.and_with(IS_RESOURCE);
-        self.add(filter);
+        self.add(FilteredAccess::resource_write(index));
     }
 
     /// Adds a write access to a resource to the set.
@@ -1139,15 +1171,21 @@ impl FilteredAccessSet {
 }
 
 /// A set of [`ComponentId`]s.
+///
+/// Ids in the low range (see [`LOW_COMPONENT_ID_LIMIT`](crate::component::LOW_COMPONENT_ID_LIMIT))
+/// are stored in a bitset. All other ids are stored in a sorted list.
 #[derive(Default, Eq)]
-#[repr(transparent)]
-pub struct ComponentIdSet(FixedBitSet);
+pub struct ComponentIdSet {
+    low: FixedBitSet,
+    /// The high ids, sorted.
+    high: Vec<ComponentId>,
+}
 
 impl PartialEq for ComponentIdSet {
     fn eq(&self, other: &Self) -> bool {
         // `FixedBitSet` requires equal lengths for equality,
         // but we consider two sets equal if they have the same bits set
-        self.0.symmetric_difference(&other.0).next().is_none()
+        self.low.symmetric_difference(&other.low).next().is_none() && self.high == other.high
     }
 }
 
@@ -1155,70 +1193,112 @@ impl ComponentIdSet {
     /// Create a new empty `ComponentIdSet`.
     #[inline]
     pub const fn new() -> Self {
-        Self(FixedBitSet::new())
+        Self {
+            low: FixedBitSet::new(),
+            high: Vec::new(),
+        }
     }
 
+    /// Creates a set of low ids from a bitset over [`ComponentId::low_index`].
     #[cfg(test)]
     pub(crate) fn from_bits(bits: FixedBitSet) -> Self {
-        Self(bits)
+        Self {
+            low: bits,
+            high: Vec::new(),
+        }
     }
 
     /// Adds a [`ComponentId`] to the set.
     #[inline]
-    pub fn insert(&mut self, index: ComponentId) {
-        self.0.grow_and_insert(index.index());
+    pub fn insert(&mut self, id: ComponentId) {
+        match id.low_index() {
+            Some(index) => self.low.grow_and_insert(index),
+            None => {
+                if let Err(position) = self.high.binary_search(&id) {
+                    self.high.insert(position, id);
+                }
+            }
+        }
     }
 
     /// Removes a [`ComponentId`] from the set.
     #[inline]
-    pub fn remove(&mut self, index: ComponentId) {
-        if index.index() < self.0.len() {
-            self.0.remove(index.index());
+    pub fn remove(&mut self, id: ComponentId) {
+        match id.low_index() {
+            Some(index) => {
+                if index < self.low.len() {
+                    self.low.remove(index);
+                }
+            }
+            None => {
+                if let Ok(position) = self.high.binary_search(&id) {
+                    self.high.remove(position);
+                }
+            }
         }
     }
 
     /// Removes all [`ComponentId`]s from the set.
     #[inline]
     pub fn clear(&mut self) {
-        self.0.clear();
+        self.low.clear();
+        self.high.clear();
     }
 
     /// Returns `true` if the [`ComponentId`] is in the set.
     #[inline]
-    pub fn contains(&self, index: ComponentId) -> bool {
-        self.0.contains(index.index())
+    pub fn contains(&self, id: ComponentId) -> bool {
+        match id.low_index() {
+            Some(index) => self.low.contains(index),
+            None => self.high.binary_search(&id).is_ok(),
+        }
     }
 
     /// Returns `true` if `self` has no elements in common with `other`. This
     /// is equivalent to checking for an empty intersection.
     #[inline]
     pub fn is_disjoint(&self, other: &ComponentIdSet) -> bool {
-        self.0.is_disjoint(&other.0)
+        self.low.is_disjoint(&other.low)
+            && SortedMerge::new(&self.high, &other.high, MergeKind::Intersection)
+                .next()
+                .is_none()
     }
 
     /// Returns `true` if the set is a subset of another, i.e. `other` contains
     /// at least all the values in `self`.
     #[inline]
     pub fn is_subset(&self, other: &ComponentIdSet) -> bool {
-        self.0.is_subset(&other.0)
+        self.low.is_subset(&other.low)
+            && SortedMerge::new(&self.high, &other.high, MergeKind::Difference)
+                .next()
+                .is_none()
     }
 
     /// Returns `true` if the set is empty.
     #[inline]
     pub fn is_clear(&self) -> bool {
-        self.0.is_clear()
+        self.low.is_clear() && self.high.is_empty()
     }
 
     /// Iterates the [`ComponentId`]s in the set.
     #[inline]
-    pub fn iter(&self) -> ComponentIdIter<Ones<'_>> {
-        ComponentIdIter(self.0.ones())
+    pub fn iter(&self) -> ComponentIdIter<Ones<'_>, Copied<slice::Iter<'_, ComponentId>>> {
+        ComponentIdIter {
+            low: self.low.ones(),
+            high: self.high.iter().copied(),
+        }
     }
 
     /// Returns a lazy iterator over the union of two [`ComponentIdSet`]s.
     #[inline]
-    pub fn union<'a>(&'a self, other: &'a ComponentIdSet) -> ComponentIdIter<Union<'a>> {
-        ComponentIdIter(self.0.union(&other.0))
+    pub fn union<'a>(
+        &'a self,
+        other: &'a ComponentIdSet,
+    ) -> ComponentIdIter<Union<'a>, SortedMerge<'a>> {
+        ComponentIdIter {
+            low: self.low.union(&other.low),
+            high: SortedMerge::new(&self.high, &other.high, MergeKind::Union),
+        }
     }
 
     /// Returns a lazy iterator over the intersection of two [`ComponentIdSet`]s.
@@ -1226,32 +1306,50 @@ impl ComponentIdSet {
     pub fn intersection<'a>(
         &'a self,
         other: &'a ComponentIdSet,
-    ) -> ComponentIdIter<Intersection<'a>> {
-        ComponentIdIter(self.0.intersection(&other.0))
+    ) -> ComponentIdIter<Intersection<'a>, SortedMerge<'a>> {
+        ComponentIdIter {
+            low: self.low.intersection(&other.low),
+            high: SortedMerge::new(&self.high, &other.high, MergeKind::Intersection),
+        }
     }
 
     /// Returns a lazy iterator over the difference of two [`ComponentIdSet`]s.
     #[inline]
-    pub fn difference<'a>(&'a self, other: &'a ComponentIdSet) -> ComponentIdIter<Difference<'a>> {
-        ComponentIdIter(self.0.difference(&other.0))
+    pub fn difference<'a>(
+        &'a self,
+        other: &'a ComponentIdSet,
+    ) -> ComponentIdIter<Difference<'a>, SortedMerge<'a>> {
+        ComponentIdIter {
+            low: self.low.difference(&other.low),
+            high: SortedMerge::new(&self.high, &other.high, MergeKind::Difference),
+        }
     }
 
     /// In-place union of two [`ComponentIdSet`]s.
     #[inline]
     pub fn union_with(&mut self, other: &ComponentIdSet) {
-        self.0.union_with(&other.0);
+        self.low.union_with(&other.low);
+        if !other.high.is_empty() {
+            self.high = SortedMerge::new(&self.high, &other.high, MergeKind::Union).collect();
+        }
     }
 
     /// In-place intersection of two [`ComponentIdSet`]s.
     #[inline]
     pub fn intersect_with(&mut self, other: &ComponentIdSet) {
-        self.0.intersect_with(&other.0);
+        self.low.intersect_with(&other.low);
+        if !self.high.is_empty() {
+            self.high.retain(|id| other.high.binary_search(id).is_ok());
+        }
     }
 
     /// In-place difference of two [`ComponentIdSet`]s.
     #[inline]
     pub fn difference_with(&mut self, other: &ComponentIdSet) {
-        self.0.difference_with(&other.0);
+        self.low.difference_with(&other.low);
+        if !self.high.is_empty() && !other.high.is_empty() {
+            self.high.retain(|id| other.high.binary_search(id).is_err());
+        }
     }
 
     /// In-place reversed difference of two [`ComponentIdSet`]s.
@@ -1260,51 +1358,54 @@ impl ComponentIdSet {
     pub fn difference_from(&mut self, other: &ComponentIdSet) {
         // Calculate `other - self` as `!self & other`
         // We have to grow here because the new bits are going to get flipped to 1.
-        self.0.grow(other.0.len());
-        self.0.toggle_range(..);
-        self.0.intersect_with(&other.0);
+        self.low.grow(other.low.len());
+        self.low.toggle_range(..);
+        self.low.intersect_with(&other.low);
+        self.high = SortedMerge::new(&other.high, &self.high, MergeKind::Difference).collect();
     }
 }
 
 impl Debug for ComponentIdSet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // `FixedBitSet` normally has a `Debug` output like:
-        // FixedBitSet { data: [ 160 ], length: 8 }
-        // Instead, print the list of set values, like:
-        // [ 5, 7 ]
-        // Don't wrap in `ComponentId`, since that would just output:
-        // [ ComponentId(5), ComponentId(7) ]
-        f.debug_list().entries(self.0.ones()).finish()
+        // Print the list of ids, like `[ComponentId(5), ComponentId(7)]`.
+        f.debug_list().entries(self.iter()).finish()
     }
 }
 
 impl Clone for ComponentIdSet {
     #[inline]
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self {
+            low: self.low.clone(),
+            high: self.high.clone(),
+        }
     }
 
     #[inline]
     fn clone_from(&mut self, source: &Self) {
-        self.0.clone_from(&source.0);
+        self.low.clone_from(&source.low);
+        self.high.clone_from(&source.high);
     }
 }
 
 impl IntoIterator for ComponentIdSet {
     type Item = ComponentId;
 
-    type IntoIter = ComponentIdIter<IntoOnes>;
+    type IntoIter = ComponentIdIter<IntoOnes, vec::IntoIter<ComponentId>>;
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
-        ComponentIdIter(self.0.into_ones())
+        ComponentIdIter {
+            low: self.low.into_ones(),
+            high: self.high.into_iter(),
+        }
     }
 }
 
 impl<'a> IntoIterator for &'a ComponentIdSet {
     type Item = ComponentId;
 
-    type IntoIter = ComponentIdIter<Ones<'a>>;
+    type IntoIter = ComponentIdIter<Ones<'a>, Copied<slice::Iter<'a, ComponentId>>>;
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
@@ -1315,53 +1416,148 @@ impl<'a> IntoIterator for &'a ComponentIdSet {
 impl FromIterator<ComponentId> for ComponentIdSet {
     #[inline]
     fn from_iter<T: IntoIterator<Item = ComponentId>>(iter: T) -> Self {
-        Self(FixedBitSet::from_iter(
-            iter.into_iter().map(ComponentId::index),
-        ))
+        let mut set = Self::new();
+        set.extend(iter);
+        set
     }
 }
 
 impl Extend<ComponentId> for ComponentIdSet {
     #[inline]
     fn extend<T: IntoIterator<Item = ComponentId>>(&mut self, iter: T) {
-        self.0.extend(iter.into_iter().map(ComponentId::index));
+        for id in iter {
+            self.insert(id);
+        }
     }
 }
 
-/// An iterator of [`ComponentId`]s.
+/// An iterator of [`ComponentId`]s from a [`ComponentIdSet`].
 ///
-/// This is equivalent to `map(ComponentId::new)`,
-/// but is a named type to allow it to be used in associated types.
-#[repr(transparent)]
-pub struct ComponentIdIter<I>(I);
+/// This yields the low ids from a bitset iterator `L`, then the other ids from `H`.
+/// It is a named type to allow it to be used in associated types.
+pub struct ComponentIdIter<L, H> {
+    low: L,
+    high: H,
+}
 
-impl<I: Iterator<Item = usize>> Iterator for ComponentIdIter<I> {
+impl<L: Iterator<Item = usize>, H: Iterator<Item = ComponentId>> Iterator
+    for ComponentIdIter<L, H>
+{
     type Item = ComponentId;
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.0.next().map(ComponentId::new)
+        match self.low.next() {
+            Some(index) => Some(ComponentId::from_low_index(index)),
+            None => self.high.next(),
+        }
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
+        let (low_min, low_max) = self.low.size_hint();
+        let (high_min, high_max) = self.high.size_hint();
+        (
+            low_min.saturating_add(high_min),
+            low_max.zip(high_max).and_then(|(a, b)| a.checked_add(b)),
+        )
     }
 }
 
-impl<I: DoubleEndedIterator<Item = usize>> DoubleEndedIterator for ComponentIdIter<I> {
+impl<L: DoubleEndedIterator<Item = usize>, H: DoubleEndedIterator<Item = ComponentId>>
+    DoubleEndedIterator for ComponentIdIter<L, H>
+{
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        self.0.next_back().map(ComponentId::new)
+        match self.high.next_back() {
+            Some(id) => Some(id),
+            None => self.low.next_back().map(ComponentId::from_low_index),
+        }
     }
 }
 
-impl<I: FusedIterator<Item = usize>> FusedIterator for ComponentIdIter<I> {}
+impl<L: FusedIterator<Item = usize>, H: FusedIterator<Item = ComponentId>> FusedIterator
+    for ComponentIdIter<L, H>
+{
+}
+
+#[derive(Clone, Copy)]
+enum MergeKind {
+    Union,
+    Intersection,
+    Difference,
+}
+
+/// A lazy set operation over two sorted lists of high [`ComponentId`]s.
+///
+/// This is the high-id half of the iterators returned by [`ComponentIdSet::union`],
+/// [`ComponentIdSet::intersection`] and [`ComponentIdSet::difference`].
+pub struct SortedMerge<'a> {
+    a: &'a [ComponentId],
+    b: &'a [ComponentId],
+    kind: MergeKind,
+}
+
+impl<'a> SortedMerge<'a> {
+    fn new(a: &'a [ComponentId], b: &'a [ComponentId], kind: MergeKind) -> Self {
+        Self { a, b, kind }
+    }
+}
+
+impl Iterator for SortedMerge<'_> {
+    type Item = ComponentId;
+
+    fn next(&mut self) -> Option<ComponentId> {
+        loop {
+            match (self.a.split_first(), self.b.split_first()) {
+                (Some((&a, a_rest)), Some((&b, b_rest))) => match a.cmp(&b) {
+                    Ordering::Less => {
+                        self.a = a_rest;
+                        if matches!(self.kind, MergeKind::Union | MergeKind::Difference) {
+                            return Some(a);
+                        }
+                    }
+                    Ordering::Greater => {
+                        self.b = b_rest;
+                        if matches!(self.kind, MergeKind::Union) {
+                            return Some(b);
+                        }
+                    }
+                    Ordering::Equal => {
+                        self.a = a_rest;
+                        self.b = b_rest;
+                        if matches!(self.kind, MergeKind::Union | MergeKind::Intersection) {
+                            return Some(a);
+                        }
+                    }
+                },
+                (Some((&a, a_rest)), None) => {
+                    self.a = a_rest;
+                    return match self.kind {
+                        MergeKind::Union | MergeKind::Difference => Some(a),
+                        MergeKind::Intersection => None,
+                    };
+                }
+                (None, Some((&b, b_rest))) => {
+                    self.b = b_rest;
+                    return match self.kind {
+                        MergeKind::Union => Some(b),
+                        MergeKind::Intersection | MergeKind::Difference => None,
+                    };
+                }
+                (None, None) => return None,
+            }
+        }
+    }
+}
+
+impl FusedIterator for SortedMerge<'_> {}
 
 #[cfg(test)]
 mod tests {
     use crate::{
-        component::ComponentIds,
+        component::{ComponentId, ComponentIds, LOW_COMPONENT_ID_LIMIT},
+        entity::{Entity, EntityIndex},
         query::{
             access::{AccessFilters, InvertibleComponentIdSet},
             Access, AccessConflicts, ComponentAccessKind, ComponentIdSet, FilteredAccess,
@@ -1370,6 +1566,64 @@ mod tests {
     };
     use alloc::{vec, vec::Vec};
     use fixedbitset::FixedBitSet;
+
+    fn high_id(index: u32) -> ComponentId {
+        ComponentId::from_entity_unchecked(Entity::from_index(
+            EntityIndex::from_raw_u32(LOW_COMPONENT_ID_LIMIT + index).unwrap(),
+        ))
+    }
+
+    #[test]
+    fn component_id_set_mixed_tiers() {
+        let mut ids = ComponentIds::default();
+        let l0 = ids.next_mut();
+        let l1 = ids.next_mut();
+        let (h0, h1, h2) = (high_id(0), high_id(1), high_id(2));
+
+        let a = ComponentIdSet::from_iter([l0, h2, h0]);
+        let b = ComponentIdSet::from_iter([l1, h0, h1]);
+        assert!(a.contains(h0) && a.contains(h2) && !a.contains(h1));
+        assert_eq!(a.iter().collect::<Vec<_>>(), [l0, h0, h2]);
+
+        assert_eq!(a.union(&b).collect::<Vec<_>>(), [l0, l1, h0, h1, h2]);
+        assert_eq!(a.intersection(&b).collect::<Vec<_>>(), [h0]);
+        assert_eq!(a.difference(&b).collect::<Vec<_>>(), [l0, h2]);
+        assert!(!a.is_disjoint(&b));
+        assert!(ComponentIdSet::from_iter([h2]).is_disjoint(&b));
+        assert!(ComponentIdSet::from_iter([l0, h2]).is_subset(&a));
+        assert!(!ComponentIdSet::from_iter([h1]).is_subset(&a));
+
+        let mut c = a.clone();
+        c.union_with(&b);
+        assert_eq!(c, ComponentIdSet::from_iter([l0, l1, h0, h1, h2]));
+        let mut c = a.clone();
+        c.intersect_with(&b);
+        assert_eq!(c, ComponentIdSet::from_iter([h0]));
+        let mut c = a.clone();
+        c.difference_with(&b);
+        assert_eq!(c, ComponentIdSet::from_iter([l0, h2]));
+        let mut c = a.clone();
+        c.difference_from(&b);
+        assert_eq!(c, ComponentIdSet::from_iter([l1, h1]));
+
+        let mut c = a.clone();
+        c.remove(h0);
+        c.remove(l0);
+        assert_eq!(c.into_iter().collect::<Vec<_>>(), [h2]);
+    }
+
+    #[test]
+    fn access_conflicts_with_high_ids() {
+        let (h0, h1) = (high_id(0), high_id(1));
+        let mut a = Access::default();
+        a.add_write(h0);
+        let mut b = Access::default();
+        b.add_read(h1);
+        assert!(a.is_compatible(&b));
+        b.add_read(h0);
+        assert!(!a.is_compatible(&b));
+        assert_eq!(a.get_conflicts(&b), AccessConflicts::from(vec![h0]));
+    }
 
     #[test]
     fn test_access_clone() {

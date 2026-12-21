@@ -40,11 +40,11 @@ impl Observers {
         use crate::lifecycle::*;
 
         match event_key {
-            ADD => &mut self.add,
-            INSERT => &mut self.insert,
-            DISCARD => &mut self.discard,
-            REMOVE => &mut self.remove,
-            DESPAWN => &mut self.despawn,
+            key if key == ADD => &mut self.add,
+            key if key == INSERT => &mut self.insert,
+            key if key == DISCARD => &mut self.discard,
+            key if key == REMOVE => &mut self.remove,
+            key if key == DESPAWN => &mut self.despawn,
             _ => self.cache.entry(event_key).or_default(),
         }
     }
@@ -63,11 +63,11 @@ impl Observers {
         use crate::lifecycle::*;
 
         match event_key {
-            ADD => Some(&self.add),
-            INSERT => Some(&self.insert),
-            DISCARD => Some(&self.discard),
-            REMOVE => Some(&self.remove),
-            DESPAWN => Some(&self.despawn),
+            key if key == ADD => Some(&self.add),
+            key if key == INSERT => Some(&self.insert),
+            key if key == DISCARD => Some(&self.discard),
+            key if key == REMOVE => Some(&self.remove),
+            key if key == DESPAWN => Some(&self.despawn),
             _ => self.cache.get(&event_key),
         }
     }
@@ -76,11 +76,11 @@ impl Observers {
         use crate::lifecycle::*;
 
         match event_key {
-            ADD => Some(ArchetypeFlags::ON_ADD_OBSERVER),
-            INSERT => Some(ArchetypeFlags::ON_INSERT_OBSERVER),
-            DISCARD => Some(ArchetypeFlags::ON_DISCARD_OBSERVER),
-            REMOVE => Some(ArchetypeFlags::ON_REMOVE_OBSERVER),
-            DESPAWN => Some(ArchetypeFlags::ON_DESPAWN_OBSERVER),
+            key if key == ADD => Some(ArchetypeFlags::ON_ADD_OBSERVER),
+            key if key == INSERT => Some(ArchetypeFlags::ON_INSERT_OBSERVER),
+            key if key == DISCARD => Some(ArchetypeFlags::ON_DISCARD_OBSERVER),
+            key if key == REMOVE => Some(ArchetypeFlags::ON_REMOVE_OBSERVER),
+            key if key == DESPAWN => Some(ArchetypeFlags::ON_DESPAWN_OBSERVER),
             _ => None,
         }
     }

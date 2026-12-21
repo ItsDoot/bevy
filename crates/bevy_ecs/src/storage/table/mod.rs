@@ -4,9 +4,11 @@ pub use column::Column;
 
 use crate::{
     change_detection::{AtomicSummaryTick, CheckChangeTicks, ComponentTicks, MaybeLocation, Tick},
-    component::{ComponentId, ComponentInfo, Components},
+    component::{
+        ComponentId, ComponentInfo, Components, DenseComponentMap, ImmutableDenseComponentMap,
+    },
     entity::Entity,
-    storage::{AbortOnPanic, ImmutableSparseSet, SparseSet},
+    storage::AbortOnPanic,
 };
 use alloc::{boxed::Box, vec, vec::Vec};
 use bevy_platform::collections::HashMap;
@@ -138,7 +140,7 @@ impl TableRow {
 // it must be the correct capacity to allocate, reallocate, and deallocate all columns. This
 // means the safety invariant must be enforced even in `TableBuilder`.
 pub(crate) struct TableBuilder {
-    columns: SparseSet<ComponentId, Column>,
+    columns: DenseComponentMap<Column>,
     entities: Vec<Entity>,
 }
 
@@ -147,7 +149,7 @@ impl TableBuilder {
     /// `column_capacity` (How many columns?) and `capacity` (How many entities per column?).
     pub fn with_capacity(capacity: usize, column_capacity: usize) -> Self {
         Self {
-            columns: SparseSet::with_capacity(column_capacity),
+            columns: DenseComponentMap::with_capacity(column_capacity),
             entities: Vec::with_capacity(capacity),
         }
     }
@@ -208,7 +210,7 @@ impl TableBuilder {
 // it must be the correct capacity to allocate, reallocate, and deallocate all columns. This
 // means the safety invariant must be enforced even in `TableBuilder`.
 pub struct Table {
-    columns: ImmutableSparseSet<ComponentId, Column>,
+    columns: ImmutableDenseComponentMap<Column>,
     entities: Vec<Entity>,
 }
 
@@ -610,21 +612,6 @@ impl Table {
         self.columns.values()
     }
 
-    /// Clears all of the stored components in the [`Table`].
-    ///
-    /// # Panics
-    /// - Panics if any of the components in any of the columns panics while being dropped.
-    pub(crate) fn clear(&mut self) {
-        let len = self.entity_count() as usize;
-        // We must clear the entities first, because in the drop function causes a panic, it will result in a double free of the columns.
-        self.entities.clear();
-        for column in self.columns.values_mut() {
-            // SAFETY: we defer `self.entities.clear()` until after clearing the columns,
-            // so `self.len()` should match the columns' len
-            unsafe { column.clear(len) };
-        }
-    }
-
     /// Moves component data out of the [`Table`].
     ///
     /// This function leaves the underlying memory unchanged, but the component behind
@@ -764,16 +751,27 @@ impl Tables {
         *value
     }
 
+    /// Removes the tables with the unregistered component `id` from the lookup and frees their
+    /// storage, so a component that later gets the same id gets new tables. Their slots stay, so
+    /// their [`TableId`]s remain valid.
+    ///
+    /// No entity may have `id`.
+    pub(crate) fn remove_component(&mut self, id: ComponentId) {
+        let tables = &mut self.tables;
+        self.table_ids.retain(|components, table_id| {
+            let keep = !components.contains(&id);
+            if !keep {
+                let table = &mut tables[table_id.as_usize()];
+                debug_assert!(table.is_empty());
+                table.shrink_to(0);
+            }
+            keep
+        });
+    }
+
     /// Iterates through all of the tables stored within in [`TableId`] order.
     pub fn iter(&self) -> core::slice::Iter<'_, Table> {
         self.tables.iter()
-    }
-
-    /// Clears all data from all [`Table`]s stored within.
-    pub(crate) fn clear(&mut self) {
-        for table in &mut self.tables {
-            table.clear();
-        }
     }
 
     pub(crate) fn check_change_ticks(&mut self, check: CheckChangeTicks) {
@@ -832,11 +830,13 @@ impl Tables {
         let last_index = src_table.entities.len();
         let swapped_entity = src_table.entities.get(row.index()).copied();
 
-        let mut dst_ids = dst_table.columns.indices.iter().copied().peekable();
-        let mut dst_columns = dst_table.columns.dense.iter_mut();
+        let (dst_ids, dst_columns) = dst_table.columns.indices_and_values_mut();
+        let mut dst_ids = dst_ids.iter().copied().peekable();
+        let mut dst_columns = dst_columns.iter_mut();
 
-        let src_ids = src_table.columns.indices.iter().copied();
-        let src_columns = src_table.columns.dense.iter_mut();
+        let (src_ids, src_columns) = src_table.columns.indices_and_values_mut();
+        let src_ids = src_ids.iter().copied();
+        let src_columns = src_columns.iter_mut();
 
         for (src_component_id, src_column) in core::iter::zip(src_ids, src_columns) {
             // `dst_component_id` < `src_component_id` means `dst_component_id` was inserted.
@@ -928,7 +928,8 @@ impl Drop for Table {
 mod tests {
     use crate::{
         change_detection::{MaybeLocation, Tick},
-        component::{Component, ComponentIds, Components, ComponentsRegistrator},
+        component::{Component, Components, ComponentsRegistrator},
+        entity::EntityAllocator,
         entity::{Entity, EntityIndex},
         ptr::OwningPtr,
         storage::{TableBuilder, TableId, TableRow, Tables},
@@ -953,10 +954,9 @@ mod tests {
     #[test]
     fn table() {
         let mut components = Components::default();
-        let mut componentids = ComponentIds::default();
+        let allocator = EntityAllocator::default();
         // SAFETY: They are both new.
-        let mut registrator =
-            unsafe { ComponentsRegistrator::new(&mut components, &mut componentids) };
+        let mut registrator = unsafe { ComponentsRegistrator::new(&mut components, &allocator) };
         let component_id = registrator.register_component::<W<TableRow>>();
         let columns = &[component_id];
         let mut table = TableBuilder::with_capacity(0, columns.len())
@@ -992,7 +992,8 @@ mod tests {
     mod shrink {
         use crate::{
             change_detection::{MaybeLocation, Tick},
-            component::{Component, ComponentId, ComponentIds, Components, ComponentsRegistrator},
+            component::{Component, ComponentId, Components, ComponentsRegistrator},
+            entity::EntityAllocator,
             entity::{Entity, EntityIndex},
             ptr::OwningPtr,
             storage::{Table, TableBuilder, TableRow},
@@ -1027,10 +1028,10 @@ mod tests {
             /// Builds an empty table with a [`Name`] and a [`Marker`] column.
             fn new() -> (Table, Self) {
                 let mut components = Components::default();
-                let mut component_ids = ComponentIds::default();
+                let allocator = EntityAllocator::default();
                 // SAFETY: They are both new.
                 let mut registrator =
-                    unsafe { ComponentsRegistrator::new(&mut components, &mut component_ids) };
+                    unsafe { ComponentsRegistrator::new(&mut components, &allocator) };
                 let name = registrator.register_component::<Name>();
                 let marker = registrator.register_component::<Marker>();
                 let table = TableBuilder::with_capacity(0, 2)

@@ -470,6 +470,36 @@ impl Components {
         Ok(())
     }
 
+    /// Makes `requiree` stop requiring the unregistered component `removed`, along with the
+    /// components it required only through `removed`.
+    ///
+    /// # Safety
+    ///
+    /// - `requiree` must be valid in `self`;
+    /// - every component that `requiree` directly requires must be valid in `self` and must not
+    ///   require `removed`.
+    pub(super) unsafe fn forget_required(&mut self, requiree: ComponentId, removed: ComponentId) {
+        // SAFETY: the caller ensures that `requiree` is valid.
+        unsafe {
+            self.required_components_scope(requiree, |this, required_components| {
+                required_components.direct.shift_remove(&removed);
+                let previous = core::mem::take(&mut required_components.all);
+                // SAFETY: the caller ensures that the remaining direct required components are
+                // valid and no longer require `removed`.
+                required_components.rebuild_inherited_required_components(this);
+                for dropped in previous.keys() {
+                    if required_components.all.contains_key(dropped) {
+                        continue;
+                    }
+                    // `removed` itself is no longer registered.
+                    if let Some(required_by) = this.get_required_by_mut(*dropped) {
+                        required_by.shift_remove(&requiree);
+                    }
+                }
+            });
+        }
+    }
+
     /// Temporarily take out the [`RequiredComponents`] of the component with id `component_id`
     /// and runs the given closure with mutable access to `self` and the given [`RequiredComponents`].
     ///

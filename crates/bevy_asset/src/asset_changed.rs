@@ -13,7 +13,6 @@ use bevy_ecs::{
     component::ComponentId,
     prelude::{Entity, Resource, World},
     query::{FilteredAccess, FilteredAccessSet, QueryData, QueryFilter, ReadFetch, WorldQuery},
-    resource::IS_RESOURCE,
     storage::{Table, TableRow},
     world::unsafe_world_cell::UnsafeWorldCell,
 };
@@ -258,10 +257,7 @@ unsafe impl<A: AsAssetId> WorldQuery for AssetChanged<A> {
         state: &Self::State,
         component_access_set: &mut FilteredAccessSet,
     ) -> Result<(), FilteredAccessSet> {
-        let mut filter = FilteredAccess::default();
-        filter.add_read(state.resource_id);
-        filter.and_with(IS_RESOURCE);
-
+        let filter = FilteredAccess::resource_read(state.resource_id);
         component_access_set.try_add(filter)?;
         Ok(())
     }
@@ -368,7 +364,14 @@ mod tests {
 
         fn system(
             _: Query<&Foo, AssetChanged<MyComponent>>,
-            _: Query<&mut AssetChanges<MyAsset>, bevy_ecs::query::Without<Foo>>,
+            // Resource entities are component entities, which queries skip unless allowed.
+            _: Query<
+                &mut AssetChanges<MyAsset>,
+                (
+                    bevy_ecs::query::Without<Foo>,
+                    bevy_ecs::query::Allow<bevy_ecs::component::IsComponent>,
+                ),
+            >,
         ) {
         }
         assert_is_system(system);

@@ -1045,7 +1045,11 @@ mod tests {
             world.insert_resource(R);
 
             let mut schedule = Schedule::default();
-            schedule.add_systems((resmut_system, entity_ref_system));
+            // Resource entities are component entities, which queries skip unless allowed.
+            schedule.add_systems((
+                resmut_system,
+                |_query: Query<EntityRef, Allow<crate::component::IsComponent>>| {},
+            ));
 
             let _ = schedule.initialize(&mut world);
 
@@ -1068,7 +1072,12 @@ mod tests {
             world.insert_resource(R);
 
             let mut schedule = Schedule::default();
-            schedule.add_systems((res_system, nonsend_system, entity_mut_system));
+            // Resource entities are component entities, which queries skip unless allowed.
+            schedule.add_systems((
+                res_system,
+                nonsend_system,
+                |_query: Query<EntityMut, Allow<crate::component::IsComponent>>| {},
+            ));
 
             let _ = schedule.initialize(&mut world);
 

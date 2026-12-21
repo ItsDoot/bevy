@@ -43,6 +43,7 @@ use log::warn;
 use nonmax::NonMaxU32;
 
 use super::{Entity, EntityIndex, EntitySetIterator};
+use crate::component::LOW_COMPONENT_ID_LIMIT;
 
 /// This is the item we store in the free list.
 /// Effectively, this is a `MaybeUninit<Entity>` where uninit is represented by `Entity::PLACEHOLDER`.
@@ -796,6 +797,40 @@ impl FreshAllocator {
     }
 }
 
+/// Hands out entity indices in the low range, `[0, LOW_COMPONENT_ID_LIMIT)`, for component ids.
+///
+/// These indices are never freed and never reused (Invariant L): a low component id always has
+/// generation [`EntityGeneration::FIRST`](super::EntityGeneration::FIRST).
+struct LowAllocator {
+    /// The next low index to give out.
+    next: AtomicU32,
+}
+
+impl LowAllocator {
+    /// Allocates a low [`Entity`], or returns `None` if the low range is used up.
+    #[inline]
+    fn alloc(&self) -> Option<Entity> {
+        let mut index = self.next.load(Ordering::Relaxed);
+        loop {
+            if index >= LOW_COMPONENT_ID_LIMIT {
+                return None;
+            }
+            match self.next.compare_exchange_weak(
+                index,
+                index + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(current) => index = current,
+            }
+        }
+        // SAFETY: `index < LOW_COMPONENT_ID_LIMIT < u32::MAX`.
+        let index = unsafe { EntityIndex::new(NonMaxU32::new_unchecked(index)) };
+        Some(Entity::from_index(index))
+    }
+}
+
 /// An [`Iterator`] returning a sequence of [`EntityIndex`] values from an [`Allocator`] that are never aliased.
 /// These rows have never been given out before.
 ///
@@ -828,17 +863,22 @@ struct SharedAllocator {
     /// The entities pending reuse
     free: FreeList,
     fresh: FreshAllocator,
+    /// The allocator for low component ids.
+    low: LowAllocator,
     /// Tracks whether or not the primary [`Allocator`] has been closed or not.
     is_closed: AtomicBool,
 }
 
 impl SharedAllocator {
-    /// Constructs a [`SharedAllocator`]
+    /// Constructs a [`SharedAllocator`] that has given out no index.
     fn new() -> Self {
         Self {
             free: FreeList::new(),
             fresh: FreshAllocator {
-                next_entity_index: AtomicU32::new(0),
+                next_entity_index: AtomicU32::new(LOW_COMPONENT_ID_LIMIT),
+            },
+            low: LowAllocator {
+                next: AtomicU32::new(0),
             },
             is_closed: AtomicBool::new(false),
         }
@@ -918,6 +958,22 @@ impl Allocator {
         }
     }
 
+    /// Allocates an [`Entity`] for a new component id.
+    ///
+    /// This takes a low index while any remain, and otherwise allocates a normal entity.
+    #[inline]
+    pub(super) fn alloc_component_id(&self) -> Entity {
+        self.shared.low.alloc().unwrap_or_else(|| self.alloc())
+    }
+
+    /// Marks every low index below `index` as allocated.
+    pub(super) fn reserve_low_until(&mut self, index: u32) {
+        self.shared
+            .low
+            .next
+            .fetch_max(index.min(LOW_COMPONENT_ID_LIMIT), Ordering::Relaxed);
+    }
+
     /// Allocates a new [`Entity`], reusing a freed index if one exists.
     #[inline]
     pub(super) fn alloc(&self) -> Entity {
@@ -953,6 +1009,10 @@ impl Allocator {
     /// Frees the entity allowing it to be reused.
     #[inline]
     pub(super) fn free(&mut self, entity: Entity) {
+        // Low indices belong to component ids, which are never reused.
+        if entity.index_u32() < LOW_COMPONENT_ID_LIMIT {
+            return;
+        }
         if self.local_free.is_full() {
             self.flush_freed();
         }
@@ -972,6 +1032,16 @@ impl Allocator {
     /// Frees the entities allowing them to be reused.
     #[inline]
     pub(super) fn free_many(&mut self, entities: &[Entity]) {
+        if entities
+            .iter()
+            .any(|entity| entity.index_u32() < LOW_COMPONENT_ID_LIMIT)
+        {
+            // `free` skips the low indices.
+            for &entity in entities {
+                self.free(entity);
+            }
+            return;
+        }
         if self.local_free.try_extend_from_slice(entities).is_err() {
             // SAFETY: We have `&mut self`.
             unsafe {

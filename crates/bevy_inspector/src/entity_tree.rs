@@ -14,7 +14,7 @@ use bevy_dev_tools::inspection::label_resolution::{
 };
 use bevy_ecs::{
     change_detection::{DetectChanges, Ref},
-    component::{Component, ComponentId, ComponentInfo},
+    component::{Component, ComponentId, ComponentInfo, IsComponent},
     entity::Entity,
     event::EntityEvent,
     hierarchy::{ChildOf, Children},
@@ -1619,6 +1619,7 @@ fn is_excluded(world: &World, entity: Entity) -> bool {
         return true;
     };
     if entity_ref.contains::<IsResource>()
+        || entity_ref.contains::<IsComponent>()
         || entity_ref.contains::<SystemIdMarker>()
         || entity_ref.contains::<Observer>()
     {

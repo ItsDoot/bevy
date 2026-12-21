@@ -1,10 +1,10 @@
 use crate::{
     change_detection::{CheckChangeTicks, ComponentTickCells, ComponentTicks, MaybeLocation, Tick},
-    component::{ComponentId, ComponentInfo},
+    component::{ComponentId, ComponentInfo, DenseComponentMap},
     entity::{Entity, EntityIndex},
     storage::{AbortOnPanic, Column, TableRow, VecExtensions},
 };
-use alloc::{boxed::Box, vec::Vec};
+use alloc::vec::Vec;
 use bevy_ptr::{OwningPtr, Ptr};
 use core::{cell::UnsafeCell, hash::Hash, marker::PhantomData, num::NonZero, panic::Location};
 use nonmax::{NonMaxU32, NonMaxUsize};
@@ -22,27 +22,6 @@ use nonmax::{NonMaxU32, NonMaxUsize};
 #[derive(Debug)]
 pub(crate) struct SparseArray<I, V = I> {
     values: Vec<Option<V>>,
-    marker: PhantomData<I>,
-}
-
-/// A map from `I` to `V` implemented as a `Box<[Option<V>]>`.
-///
-/// This uses less space than [`SparseArray`] because it does not
-/// need to store both length and capacity,
-/// but it cannot be changed after construction.
-///
-/// The key type, `I`, must implement [`SparseSetIndex`]
-/// to allow conversion to and from array indexes.
-///
-/// This supports fast O(1) lookups, since they are simple
-/// array indexing operations with no calculations.
-///
-/// However, it may use a lot of excess memory if the
-/// values are large or the set is sparsely populated.
-
-#[derive(Debug)]
-pub(crate) struct ImmutableSparseArray<I, V = I> {
-    values: Box<[Option<V>]>,
     marker: PhantomData<I>,
 }
 
@@ -85,7 +64,6 @@ macro_rules! impl_sparse_array {
 }
 
 impl_sparse_array!(SparseArray);
-impl_sparse_array!(ImmutableSparseArray);
 
 impl<I: SparseSetIndex, V> SparseArray<I, V> {
     /// Inserts `value` at `index` in the array.
@@ -126,27 +104,6 @@ impl<I: SparseSetIndex, V> SparseArray<I, V> {
     pub fn clear(&mut self) {
         self.values.clear();
     }
-
-    /// Converts the [`SparseArray`] into an immutable variant.
-    pub(crate) fn into_immutable(self) -> ImmutableSparseArray<I, V> {
-        ImmutableSparseArray {
-            values: self.values.into_boxed_slice(),
-            marker: PhantomData,
-        }
-    }
-
-    /// Returns an iterator over the non-empty values in the array.
-    ///
-    /// This must scan the entire array to find non-empty values,
-    /// which may be slow even if the array is sparsely populated.
-    #[inline]
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (I, &V)> {
-        self.values.iter().enumerate().filter_map(|(index, value)| {
-            value
-                .as_ref()
-                .map(|value| (SparseSetIndex::get_sparse_set_index(index), value))
-        })
-    }
 }
 
 /// A sparse data structure of [`Component`](crate::component::Component)s.
@@ -177,14 +134,6 @@ impl ComponentSparseSet {
             entities,
             sparse: Default::default(),
         }
-    }
-
-    /// Removes all of the values stored within.
-    pub(crate) fn clear(&mut self) {
-        // SAFETY: This is using the size of the ComponentSparseSet.
-        unsafe { self.dense.clear(self.len()) };
-        self.entities.clear();
-        self.sparse.clear();
     }
 
     /// Returns the number of component values in the sparse set.
@@ -516,44 +465,6 @@ pub struct SparseSet<I, V: 'static> {
     sparse: SparseArray<I, NonMaxUsize>,
 }
 
-/// A map from `I` to `V` that combines dense and sparse storage.
-///
-/// This is implemented as a sparse array mapping keys to dense indexes,
-/// plus dense arrays of indexes and keys.
-///
-/// This uses less space than [`SparseSet`] because it does not
-/// need to store both length and capacity,
-/// but it cannot be changed after construction.
-///
-/// The key type, `I`, must implement [`SparseSetIndex`]
-/// to allow conversion to and from array indexes.
-///
-/// This supports fast O(1) lookups, since they consist of one array index to map
-/// the key to a dense index, followed by a second array index to find the value.
-///
-/// This may use a lot of excess memory if the set is sparsely populated,
-/// since it stores an empty entry for each key.
-///
-/// Compared to a simple `Vec<Option<V>>`,
-/// the dense storage of values takes less memory when `V` is large,
-/// although the overhead of tracking which entries have values
-/// may make it larger when `V` is small or the set is densely populated.
-#[derive(Debug)]
-pub(crate) struct ImmutableSparseSet<I, V: 'static> {
-    /// The mapping from dense index to value.
-    ///
-    /// `dense[sparse[k]]` holds the value for `k`.
-    pub(crate) dense: Box<[V]>,
-
-    /// The reverse mapping from dense index to key.
-    ///
-    /// `indices[sparse[k]] == k`
-    pub(crate) indices: Box<[I]>,
-
-    /// The mapping from keys to dense indexes.
-    sparse: ImmutableSparseArray<I, NonMaxUsize>,
-}
-
 macro_rules! impl_sparse_set {
     ($ty:ident) => {
         #[expect(
@@ -627,7 +538,6 @@ macro_rules! impl_sparse_set {
 }
 
 impl_sparse_set!(SparseSet);
-impl_sparse_set!(ImmutableSparseSet);
 
 impl<I: SparseSetIndex, V> Default for SparseSet<I, V> {
     fn default() -> Self {
@@ -741,15 +651,6 @@ impl<I: SparseSetIndex, V> SparseSet<I, V> {
         self.indices.clear();
         self.sparse.clear();
     }
-
-    /// Converts the sparse set into its immutable variant.
-    pub(crate) fn into_immutable(self) -> ImmutableSparseSet<I, V> {
-        ImmutableSparseSet {
-            dense: self.dense.into_boxed_slice(),
-            indices: self.indices.into_boxed_slice(),
-            sparse: self.sparse.into_immutable(),
-        }
-    }
 }
 
 /// Represents something that can be stored in a [`SparseSet`] as an integer.
@@ -787,10 +688,15 @@ impl_sparse_set_index!(u8, u16, u32, u64, usize);
 /// Can be accessed via [`Storages`](crate::storage::Storages)
 #[derive(Default)]
 pub struct SparseSets {
-    sets: SparseSet<ComponentId, ComponentSparseSet>,
+    sets: DenseComponentMap<ComponentSparseSet>,
 }
 
 impl SparseSets {
+    /// Drops the sparse set of the unregistered component `id`.
+    pub(crate) fn remove(&mut self, id: ComponentId) {
+        self.sets.remove(id);
+    }
+
     /// Returns the number of [`ComponentSparseSet`]s this collection contains.
     #[inline]
     pub fn len(&self) -> usize {
@@ -806,7 +712,7 @@ impl SparseSets {
     /// An Iterator visiting all ([`ComponentId`], [`ComponentSparseSet`]) pairs.
     /// NOTE: Order is not guaranteed.
     pub fn iter(&self) -> impl Iterator<Item = (ComponentId, &ComponentSparseSet)> {
-        self.sets.iter().map(|(id, data)| (*id, data))
+        self.sets.iter()
     }
 
     /// Gets a reference to the [`ComponentSparseSet`] of a [`ComponentId`]. This may be `None` if the component has never been spawned.
@@ -837,16 +743,6 @@ impl SparseSets {
     /// Gets a mutable reference to the [`ComponentSparseSet`] of a [`ComponentId`]. This may be `None` if the component has never been spawned.
     pub(crate) fn get_mut(&mut self, component_id: ComponentId) -> Option<&mut ComponentSparseSet> {
         self.sets.get_mut(component_id)
-    }
-
-    /// Clear entities stored in each [`ComponentSparseSet`]
-    ///
-    /// # Panics
-    /// - Panics if any of the components stored within implement [`Drop`] and any of them panic.
-    pub(crate) fn clear_entities(&mut self) {
-        for set in self.sets.values_mut() {
-            set.clear();
-        }
     }
 
     pub(crate) fn check_change_ticks(&mut self, check: CheckChangeTicks) {

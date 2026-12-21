@@ -29,10 +29,6 @@ pub struct ComponentInspection {
     /// The entity that owns the component.
     pub entity: Entity,
     /// The [`ComponentId`] of the component.
-    #[cfg_attr(
-        feature = "serialize",
-        serde(with = "crate::inspection::serde_conversions::component_id")
-    )]
     pub component_id: ComponentId,
     /// The type name of the component.
     #[cfg_attr(
@@ -97,10 +93,6 @@ impl Display for ComponentInspection {
 #[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 pub struct ComponentTypeMetadata {
     /// The [`ComponentId`] of the component type.
-    #[cfg_attr(
-        feature = "serialize",
-        serde(with = "crate::inspection::serde_conversions::component_id")
-    )]
     pub component_id: ComponentId,
     /// The type name of the component.
     #[cfg_attr(
@@ -132,10 +124,6 @@ pub struct ComponentTypeMetadata {
     /// Whether the underlying component type can freely be shared across threads.
     pub is_send_and_sync: bool,
     /// The components that are automatically added alongside this component.
-    #[cfg_attr(
-        feature = "serialize",
-        serde(with = "crate::inspection::serde_conversions::slice_component_id")
-    )]
     pub required_components: Vec<ComponentId>,
     /// The registered type information of the component, if it is reflected and registered.
     #[cfg_attr(feature = "serialize", serde(skip))]
@@ -221,12 +209,6 @@ impl Display for ComponentTypeInspection {
 #[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 pub struct ComponentMetadataMap {
     /// The cached metadata.
-    #[cfg_attr(
-        feature = "serialize",
-        serde(
-            with = "crate::inspection::serde_conversions::hash_map_component_id_component_type_metadata"
-        )
-    )]
     pub map: HashMap<ComponentId, ComponentTypeMetadata>,
 }
 
@@ -235,8 +217,7 @@ impl ComponentMetadataMap {
     pub fn generate(world: &World) -> Self {
         let mut map = HashMap::new();
 
-        for index in 0..world.components().num_registered() {
-            let component_id = ComponentId::new(index);
+        for (component_id, _) in world.components().iter_registered() {
             if let Ok(metadata) = ComponentTypeMetadata::new(world, component_id) {
                 map.insert(component_id, metadata);
             }
@@ -269,8 +250,7 @@ impl ComponentMetadataMap {
 
     /// Adds entries for component types that are not yet in the map, leaving existing entries alone.
     pub fn update(&mut self, world: &World) {
-        for index in 0..world.components().num_registered() {
-            let component_id = ComponentId::new(index);
+        for (component_id, _) in world.components().iter_registered() {
             if !self.map.contains_key(&component_id)
                 && let Ok(metadata) = ComponentTypeMetadata::new(world, component_id)
             {
@@ -315,23 +295,11 @@ impl FromWorld for ComponentMetadataMap {
 #[cfg_attr(feature = "serialize", derive(serde::Serialize))]
 pub enum ComponentInspectionError {
     /// The component was not found on the entity.
-    ComponentNotFound(
-        #[cfg_attr(
-            feature = "serialize",
-            serde(with = "crate::inspection::serde_conversions::component_id")
-        )]
-        ComponentId,
-    ),
+    ComponentNotFound(ComponentId),
     /// The component type was not registered in the world.
     ComponentNotRegistered(&'static str),
     /// The component ID provided was not registered in the world.
-    ComponentIdNotRegistered(
-        #[cfg_attr(
-            feature = "serialize",
-            serde(with = "crate::inspection::serde_conversions::component_id")
-        )]
-        ComponentId,
-    ),
+    ComponentIdNotRegistered(ComponentId),
 }
 
 impl Display for ComponentInspectionError {
@@ -527,8 +495,14 @@ mod tests {
 
     #[test]
     fn unregistered_component_id_returns_error() {
+        #[derive(Component)]
+        struct Unregistered;
+
         let world = test_world();
-        let component_id = ComponentId::new(usize::MAX);
+        // A queued id is valid but not yet registered.
+        let component_id = world
+            .components_queue()
+            .queue_register_component::<Unregistered>();
 
         let result = ComponentTypeMetadata::new(&world, component_id);
 

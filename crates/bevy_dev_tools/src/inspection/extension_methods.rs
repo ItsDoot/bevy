@@ -296,7 +296,7 @@ impl WorldInspectionExtensionTrait for World {
                 .and_then(|type_registry| type_registry.read().get(type_id).cloned())
         });
 
-        let resource_entity = self.resource_entities().get(component_id);
+        let resource_entity = self.resource_entity_by_id(component_id);
 
         let value = match resource_entity {
             Some(resource_entity) => {
@@ -333,11 +333,8 @@ impl WorldInspectionExtensionTrait for World {
         &self,
         settings: ResourceInspectionSettings,
     ) -> Vec<ResourceInspection> {
-        self.resource_entities()
-            .iter()
-            .filter_map(|(component_id, _entity)| {
-                self.inspect_resource_by_id(component_id, settings).ok()
-            })
+        self.resource_ids()
+            .filter_map(|component_id| self.inspect_resource_by_id(component_id, settings).ok())
             .collect()
     }
 }
@@ -366,8 +363,7 @@ fn resolve_entity_label(
             .iter()
             .find(|component| {
                 world
-                    .resource_entities()
-                    .get(component.component_id)
+                    .resource_entity_by_id(component.component_id)
                     .is_some()
             })
             .map(|component| EntityLabel::resolved(&component.name.shortname().to_string()));

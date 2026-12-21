@@ -371,20 +371,6 @@ impl Column {
         }
     }
 
-    /// Clear all the components from this column.
-    ///
-    /// # Safety
-    /// - `len` must match the actual length of the column
-    /// -   The caller must not use the elements this column's data until [`initializing`](Self::initialize) it again (set `len` to 0).
-    pub(crate) unsafe fn clear(&mut self, len: usize) {
-        self.added_ticks.clear_elements(len);
-        self.changed_ticks.clear_elements(len);
-        self.data.clear(len);
-        self.changed_by
-            .as_mut()
-            .map(|changed_by| changed_by.clear_elements(len));
-    }
-
     /// Because this method needs parameters, it can't be the implementation of the `Drop` trait.
     /// The owner of this [`Column`] must call this method with the correct information.
     ///

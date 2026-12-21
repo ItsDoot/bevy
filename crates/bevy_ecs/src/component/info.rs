@@ -1,4 +1,4 @@
-use alloc::{borrow::Cow, vec::Vec};
+use alloc::{borrow::Cow, collections::VecDeque, vec::Vec};
 use bevy_platform::{hash::FixedHasher, sync::PoisonError};
 use bevy_ptr::OwningPtr;
 #[cfg(feature = "bevy_reflect")]
@@ -15,15 +15,14 @@ use indexmap::IndexSet;
 use crate::{
     archetype::ArchetypeFlags,
     component::{
-        Component, ComponentCloneBehavior, ComponentMutability, QueuedComponents,
-        RequiredComponents, StorageType,
+        Component, ComponentCloneBehavior, ComponentMap, ComponentMutability, QueuedComponents,
+        RequiredComponents, StorageType, LOW_COMPONENT_ID_LIMIT,
     },
-    entity::Entity,
+    entity::{Entity, EntityGeneration, EntityIndex},
     lifecycle::ComponentHooks,
     relationship::{
         MaybeRelationshipAccessor, RelationshipAccessor, RelationshipAccessorInitializer,
     },
-    storage::SparseSetIndex,
 };
 
 /// Stores metadata for a type of component or resource stored in a specific [`World`](crate::world::World).
@@ -176,40 +175,109 @@ impl ComponentInfo {
 ///
 /// Given a type `T` which implements [`Component`] (including [`Resource`](crate::resource::Resource)), the `ComponentId` for `T` can be retrieved
 /// from a `World` using [`World::component_id()`](crate::world::World::component_id) or via [`Components::component_id()`].
-#[derive(Debug, Copy, Clone, Hash, Ord, PartialOrd, Eq, PartialEq)]
+///
+/// # Components are entities
+///
+/// A `ComponentId` *is* an [`Entity`] of its `World`, with the same bits:
+/// [`ComponentId::entity`] returns it, and [`Components::id_of`] converts an entity back
+/// into a `ComponentId` if it is a registered component.
+///
+/// Ids whose entity index is below [`LOW_COMPONENT_ID_LIMIT`] are in the low range. Their
+/// generation is always [`EntityGeneration::FIRST`] and their index is never reused, which
+/// lets dense structures store them by index.
+///
+/// With the `serialize` feature, a `ComponentId` serializes as its [`Entity`]. A deserialized
+/// id is only meaningful in the world it was serialized from.
+#[derive(Debug, Copy, Clone, Hash, Eq, PartialEq)]
 #[cfg_attr(
     feature = "bevy_reflect",
     derive(Reflect),
     reflect(Debug, Hash, PartialEq, Clone)
 )]
-pub struct ComponentId(usize);
+#[cfg_attr(
+    feature = "serialize",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(transparent)
+)]
+#[repr(transparent)]
+pub struct ComponentId(Entity);
 
 impl ComponentId {
-    /// Creates a new [`ComponentId`].
+    /// Wraps an entity that was allocated as a component id.
     ///
-    /// The `index` is a unique value associated with each type of component in a given world.
-    /// Usually, this value is taken from a counter incremented for each type of component registered with the world.
+    /// The entity must have come from
+    /// [`EntityAllocator::alloc_component_id`](crate::entity::EntityAllocator::alloc_component_id)
+    /// (or be one of the builtin constants), so that low ids always have generation
+    /// [`EntityGeneration::FIRST`].
     #[inline]
-    pub const fn new(index: usize) -> ComponentId {
-        ComponentId(index)
+    pub(crate) const fn from_entity_unchecked(entity: Entity) -> Self {
+        Self(entity)
     }
 
-    /// Returns the index of the current component.
+    /// Returns the entity of this component.
     #[inline]
-    pub fn index(self) -> usize {
+    pub const fn entity(self) -> Entity {
         self.0
+    }
+
+    /// Returns `Some(index)` if this id is in the low range (see [`LOW_COMPONENT_ID_LIMIT`]).
+    ///
+    /// Dense structures use this index to store low ids in arrays and bitsets.
+    #[inline]
+    pub const fn low_index(self) -> Option<usize> {
+        let index = self.0.index_u32();
+        if self.0.generation().to_bits() == EntityGeneration::FIRST.to_bits()
+            && index < LOW_COMPONENT_ID_LIMIT
+        {
+            Some(index as usize)
+        } else {
+            None
+        }
+    }
+
+    /// Rebuilds a low id from its [`low_index`](Self::low_index).
+    ///
+    /// `index` must be below [`LOW_COMPONENT_ID_LIMIT`].
+    #[inline]
+    pub(crate) const fn from_low_index(index: usize) -> Self {
+        debug_assert!(index < LOW_COMPONENT_ID_LIMIT as usize);
+        match EntityIndex::from_raw_u32(index as u32) {
+            Some(index) => Self(Entity::from_index_and_generation(
+                index,
+                EntityGeneration::FIRST,
+            )),
+            None => panic!("low component index out of range"),
+        }
+    }
+
+    /// The key used to order component ids: generation first, then index.
+    ///
+    /// This puts every low id before every other id, and orders low ids by index,
+    /// which matches the iteration order of [`ComponentIdSet`](crate::query::ComponentIdSet).
+    #[inline]
+    const fn sort_key(self) -> u64 {
+        ((self.0.generation().to_bits() as u64) << 32) | self.0.index_u32() as u64
     }
 }
 
-impl SparseSetIndex for ComponentId {
+impl PartialOrd for ComponentId {
     #[inline]
-    fn sparse_set_index(&self) -> usize {
-        self.index()
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
     }
+}
 
+impl Ord for ComponentId {
     #[inline]
-    fn get_sparse_set_index(value: usize) -> Self {
-        Self(value)
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.sort_key().cmp(&other.sort_key())
+    }
+}
+
+impl From<ComponentId> for Entity {
+    #[inline]
+    fn from(id: ComponentId) -> Self {
+        id.0
     }
 }
 
@@ -422,8 +490,14 @@ fn debug_assert_relationship_field(layout: Layout, accessor: &RelationshipAccess
 /// Stores metadata associated with each kind of [`Component`] in a given [`World`](crate::world::World).
 #[derive(Debug, Default)]
 pub struct Components {
-    pub(super) components: Vec<Option<ComponentInfo>>,
+    pub(super) components: ComponentMap<ComponentInfo>,
     pub(super) indices: TypeIdHashMap<ComponentId>,
+    /// Registered components whose entities have not been spawned yet.
+    /// [`World::flush`](crate::world::World::flush) spawns them.
+    pub(super) pending_spawns: VecDeque<ComponentId>,
+    /// Delete locks held by queries on components that can be unregistered.
+    #[cfg(debug_assertions)]
+    pub(super) delete_locks: bevy_platform::sync::Arc<super::delete_lock::DeleteLocks>,
     // This is kept internal and local to verify that no deadlocks can occur.
     pub(super) queued: bevy_platform::sync::RwLock<QueuedComponents>,
 }
@@ -442,15 +516,49 @@ impl Components {
     ) {
         descriptor.initialize(id, self);
         let info = ComponentInfo::new(descriptor);
-        let least_len = id.0 + 1;
-        if self.components.len() < least_len {
-            self.components.resize_with(least_len, || None);
-        }
-        // SAFETY: We just extended the vec to make this index valid.
-        let slot = unsafe { self.components.get_mut(id.0).unwrap_unchecked() };
+        let previous = self.components.insert(id, info);
         // Caller ensures id is unique
-        debug_assert!(slot.is_none());
-        *slot = Some(info);
+        debug_assert!(previous.is_none());
+        self.pending_spawns.push_back(id);
+    }
+
+    /// Returns `true` if a query holds a delete lock on `id`, so unregistering it logs a warning.
+    #[cfg(debug_assertions)]
+    pub(crate) fn is_delete_locked(&self, id: ComponentId) -> bool {
+        self.delete_locks.is_locked(id)
+    }
+
+    /// Removes the registration of `id` and returns its info.
+    ///
+    /// The components that `id` requires forget that `id` requires them, and the components that
+    /// require `id` stop requiring it. The caller must ensure that nothing stores a value of `id`,
+    /// and must rebuild the bundles that required `id`.
+    pub(crate) fn unregister(&mut self, id: ComponentId) -> Option<ComponentInfo> {
+        let info = self.components.remove(id)?;
+        if let Some(type_id) = info.type_id() {
+            self.indices.remove(&type_id);
+        }
+        for required in info.required_components.all.keys() {
+            if let Some(required_by) = self.get_required_by_mut(*required) {
+                required_by.shift_remove(&id);
+            }
+        }
+        // A requiree must be rebuilt after the requirees it requires. `required_by` is not ordered
+        // that way: `register_required_components` only reorders it for newly required components.
+        // A component's `all` contains the `all` of every component it requires plus that
+        // component, so it is strictly larger, and sorting by its length gives a valid order.
+        let mut requirees = info.required_by.iter().copied().collect::<Vec<_>>();
+        requirees.sort_by_cached_key(|&requiree| {
+            self.get_required_components(requiree)
+                .map_or(0, |required| required.all.len())
+        });
+        for requiree in requirees {
+            // SAFETY: `requiree` is registered, since it required `id`, and every requiree it
+            // requires has fewer required components, so it was rebuilt before and no longer
+            // requires `id`.
+            unsafe { self.forget_required(requiree, id) };
+        }
+        Some(info)
     }
 
     /// Returns the number of components registered or queued with this instance.
@@ -512,7 +620,7 @@ impl Components {
     /// This will return an incorrect result if `id` did not come from the same world as `self`. It may return `None` or a garbage value.
     #[inline]
     pub fn get_info(&self, id: ComponentId) -> Option<&ComponentInfo> {
-        self.components.get(id.0).and_then(|info| info.as_ref())
+        self.components.get(id)
     }
 
     /// Gets the [`ComponentDescriptor`] of the component with this [`ComponentId`] if it is present.
@@ -524,8 +632,8 @@ impl Components {
     #[inline]
     pub fn get_descriptor<'a>(&'a self, id: ComponentId) -> Option<Cow<'a, ComponentDescriptor>> {
         self.components
-            .get(id.0)
-            .and_then(|info| info.as_ref().map(|info| Cow::Borrowed(&info.descriptor)))
+            .get(id)
+            .map(|info| Cow::Borrowed(&info.descriptor))
             .or_else(|| {
                 let queued = self.queued.read().unwrap_or_else(PoisonError::into_inner);
                 // first check components, then resources, then dynamic
@@ -545,8 +653,8 @@ impl Components {
     #[inline]
     pub fn get_name<'a>(&'a self, id: ComponentId) -> Option<DebugName> {
         self.components
-            .get(id.0)
-            .and_then(|info| info.as_ref().map(|info| info.descriptor.name()))
+            .get(id)
+            .map(|info| info.descriptor.name())
             .or_else(|| {
                 let queued = self.queued.read().unwrap_or_else(PoisonError::into_inner);
                 // first check components, then resources, then dynamic
@@ -566,27 +674,19 @@ impl Components {
     #[inline]
     pub unsafe fn get_info_unchecked(&self, id: ComponentId) -> &ComponentInfo {
         // SAFETY: The caller ensures `id` is valid.
-        unsafe {
-            self.components
-                .get(id.0)
-                .unwrap_unchecked()
-                .as_ref()
-                .unwrap_unchecked()
-        }
+        unsafe { self.components.get(id).unwrap_unchecked() }
     }
 
     #[inline]
     pub(crate) fn get_hooks_mut(&mut self, id: ComponentId) -> Option<&mut ComponentHooks> {
-        self.components
-            .get_mut(id.0)
-            .and_then(|info| info.as_mut().map(|info| &mut info.hooks))
+        self.components.get_mut(id).map(|info| &mut info.hooks)
     }
 
     #[inline]
     pub(crate) fn get_required_components(&self, id: ComponentId) -> Option<&RequiredComponents> {
         self.components
-            .get(id.0)
-            .and_then(|info| info.as_ref().map(|info| &info.required_components))
+            .get(id)
+            .map(|info| &info.required_components)
     }
 
     #[inline]
@@ -595,8 +695,8 @@ impl Components {
         id: ComponentId,
     ) -> Option<&mut RequiredComponents> {
         self.components
-            .get_mut(id.0)
-            .and_then(|info| info.as_mut().map(|info| &mut info.required_components))
+            .get_mut(id)
+            .map(|info| &mut info.required_components)
     }
 
     #[inline]
@@ -604,9 +704,7 @@ impl Components {
         &self,
         id: ComponentId,
     ) -> Option<&IndexSet<ComponentId, FixedHasher>> {
-        self.components
-            .get(id.0)
-            .and_then(|info| info.as_ref().map(|info| &info.required_by))
+        self.components.get(id).map(|info| &info.required_by)
     }
 
     #[inline]
@@ -615,8 +713,8 @@ impl Components {
         id: ComponentId,
     ) -> Option<&mut IndexSet<ComponentId, FixedHasher>> {
         self.components
-            .get_mut(id.0)
-            .and_then(|info| info.as_mut().map(|info| &mut info.required_by))
+            .get_mut(id)
+            .map(|info| &mut info.required_by)
     }
 
     /// Returns true if the [`ComponentId`] is fully registered and valid.
@@ -624,7 +722,21 @@ impl Components {
     /// Those ids are still correct, but they are not usable in every context yet.
     #[inline]
     pub fn is_id_valid(&self, id: ComponentId) -> bool {
-        self.components.get(id.0).is_some_and(Option::is_some)
+        self.components.contains(id)
+    }
+
+    /// Takes the earliest registered component whose entity has not been spawned yet.
+    #[inline]
+    pub(crate) fn pop_pending_spawn(&mut self) -> Option<ComponentId> {
+        self.pending_spawns.pop_front()
+    }
+
+    /// Returns the [`ComponentId`] whose entity is `entity`, if `entity` is a fully registered
+    /// component of this world.
+    #[inline]
+    pub fn id_of(&self, entity: Entity) -> Option<ComponentId> {
+        let id = ComponentId(entity);
+        self.is_id_valid(id).then_some(id)
     }
 
     /// Type-erased equivalent of [`Components::valid_component_id()`].
@@ -726,10 +838,7 @@ impl Components {
 
     /// Gets an iterator over all components fully registered with this instance.
     pub fn iter_registered(&self) -> impl Iterator<Item = (ComponentId, &ComponentInfo)> + '_ {
-        self.components
-            .iter()
-            .enumerate()
-            .filter_map(|(index, info)| info.as_ref().map(|info| (ComponentId::new(index), info)))
+        self.components.iter()
     }
 
     pub(crate) fn get_relationship_accessor_mut(
@@ -737,10 +846,7 @@ impl Components {
         component_id: ComponentId,
     ) -> Option<&mut MaybeRelationshipAccessor> {
         self.components
-            .get_mut(component_id.index())
-            .and_then(|info| {
-                info.as_mut()
-                    .map(|info| &mut info.descriptor.relationship_accessor)
-            })
+            .get_mut(component_id)
+            .map(|info| &mut info.descriptor.relationship_accessor)
     }
 }

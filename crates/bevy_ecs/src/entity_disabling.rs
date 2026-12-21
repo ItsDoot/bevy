@@ -97,7 +97,7 @@
 //! [`Query` performance]: crate::prelude::Query#performance
 
 use crate::{
-    component::{ComponentId, Components, StorageType},
+    component::{ComponentId, Components, StorageType, IS_COMPONENT},
     query::FilteredAccess,
     world::{FromWorld, World},
 };
@@ -183,6 +183,7 @@ impl FromWorld for DefaultQueryFilters {
         let mut filters = DefaultQueryFilters::empty();
         let disabled_component_id = world.register_component::<Disabled>();
         filters.register_disabling_component(disabled_component_id);
+        filters.register_disabling_component(IS_COMPONENT);
         filters
     }
 }
@@ -215,6 +216,11 @@ impl DefaultQueryFilters {
         if !self.disabling.contains(&component_id) {
             self.disabling.push(component_id);
         }
+    }
+
+    /// Removes this [`ComponentId`] from the set, because the component was unregistered.
+    pub(crate) fn unregister_disabling_component(&mut self, component_id: ComponentId) {
+        self.disabling.retain(|id| *id != component_id);
     }
 
     /// Get an iterator over all of the components which disable entities when present.

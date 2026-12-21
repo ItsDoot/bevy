@@ -18,7 +18,7 @@ use alloc::{
 };
 
 use bevy_ecs::{
-    component::{ComponentId, ComponentInfo},
+    component::{ComponentId, ComponentInfo, IS_COMPONENT},
     entity::Entity,
     entity_disabling::DefaultQueryFilters,
     hierarchy::ChildOf,
@@ -85,6 +85,7 @@ impl QueryComponents {
 
     pub(crate) fn build(&self, world: &mut World) -> QueryState<Entity> {
         let internal = [
+            IS_COMPONENT,
             world.register_component::<IsResource>(),
             world.register_component::<Observer>(),
             world.register_component::<SystemIdMarker>(),

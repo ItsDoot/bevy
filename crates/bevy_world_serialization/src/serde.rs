@@ -687,38 +687,40 @@ mod tests {
                 .build()
         };
 
-        let expected = r#"(
-  resources: {
+        let expected = format!(
+            r#"(
+  resources: {{
     "bevy_world_serialization::serde::tests::MyResource": (
       foo: 123,
     ),
-  },
-  entities: {
-    "5v0": (
-      components: {
+  }},
+  entities: {{
+    "{d}": (
+      components: {{
         "bevy_world_serialization::serde::tests::FakeMesh3d": (Uuid("00000000-0000-0000-0000-000000000001")),
-      },
+      }},
     ),
-    "4v0": (
-      components: {
+    "{c}": (
+      components: {{
         "bevy_world_serialization::serde::tests::Bar": (345),
         "bevy_world_serialization::serde::tests::Baz": (789),
         "bevy_world_serialization::serde::tests::Foo": (123),
-      },
+      }},
     ),
-    "3v0": (
-      components: {
+    "{b}": (
+      components: {{
         "bevy_world_serialization::serde::tests::Bar": (345),
         "bevy_world_serialization::serde::tests::Foo": (123),
-      },
+      }},
     ),
-    "2v0": (
-      components: {
+    "{a}": (
+      components: {{
         "bevy_world_serialization::serde::tests::Foo": (123),
-      },
+      }},
     ),
-  },
-)"#;
+  }},
+)"#
+        );
         let output = dynamic_world
             .serialize(&world.resource::<AppTypeRegistry>().read())
             .unwrap();
@@ -904,11 +906,13 @@ mod tests {
     fn should_roundtrip_postcard() {
         let mut world = create_world();
 
-        world.spawn(MyComponent {
-            foo: [1, 2, 3],
-            bar: (1.3, 3.7),
-            baz: MyEnum::Tuple("Hello World!".to_string()),
-        });
+        let entity = world
+            .spawn(MyComponent {
+                foo: [1, 2, 3],
+                bar: (1.3, 3.7),
+                baz: MyEnum::Tuple("Hello World!".to_string()),
+            })
+            .id();
 
         let registry = world.resource::<AppTypeRegistry>();
         let registry = &registry.read();
@@ -919,13 +923,18 @@ mod tests {
         let serialized_world = postcard::to_allocvec(&dynamic_world_serializer).unwrap();
 
         assert_eq!(
-            vec![
-                0, 1, 253, 255, 255, 255, 15, 1, 51, 98, 101, 118, 121, 95, 119, 111, 114, 108,
-                100, 95, 115, 101, 114, 105, 97, 108, 105, 122, 97, 116, 105, 111, 110, 58, 58,
-                115, 101, 114, 100, 101, 58, 58, 116, 101, 115, 116, 115, 58, 58, 77, 121, 67, 111,
-                109, 112, 111, 110, 101, 110, 116, 1, 2, 3, 102, 102, 166, 63, 205, 204, 108, 64,
-                1, 12, 72, 101, 108, 108, 111, 32, 87, 111, 114, 108, 100, 33
-            ],
+            [
+                &[0, 1][..],
+                &postcard::to_allocvec(&entity).unwrap(),
+                &[
+                    1, 51, 98, 101, 118, 121, 95, 119, 111, 114, 108, 100, 95, 115, 101, 114, 105,
+                    97, 108, 105, 122, 97, 116, 105, 111, 110, 58, 58, 115, 101, 114, 100, 101, 58,
+                    58, 116, 101, 115, 116, 115, 58, 58, 77, 121, 67, 111, 109, 112, 111, 110, 101,
+                    110, 116, 1, 2, 3, 102, 102, 166, 63, 205, 204, 108, 64, 1, 12, 72, 101, 108,
+                    108, 111, 32, 87, 111, 114, 108, 100, 33,
+                ],
+            ]
+            .concat(),
             serialized_world
         );
 
@@ -945,11 +954,13 @@ mod tests {
     fn should_roundtrip_messagepack() {
         let mut world = create_world();
 
-        world.spawn(MyComponent {
-            foo: [1, 2, 3],
-            bar: (1.3, 3.7),
-            baz: MyEnum::Tuple("Hello World!".to_string()),
-        });
+        let entity = world
+            .spawn(MyComponent {
+                foo: [1, 2, 3],
+                bar: (1.3, 3.7),
+                baz: MyEnum::Tuple("Hello World!".to_string()),
+            })
+            .id();
 
         let registry = world.resource::<AppTypeRegistry>();
         let registry = &registry.read();
@@ -962,14 +973,19 @@ mod tests {
         dynamic_world_serializer.serialize(&mut ser).unwrap();
 
         assert_eq!(
-            vec![
-                146, 128, 129, 206, 255, 255, 255, 253, 145, 129, 217, 51, 98, 101, 118, 121, 95,
-                119, 111, 114, 108, 100, 95, 115, 101, 114, 105, 97, 108, 105, 122, 97, 116, 105,
-                111, 110, 58, 58, 115, 101, 114, 100, 101, 58, 58, 116, 101, 115, 116, 115, 58, 58,
-                77, 121, 67, 111, 109, 112, 111, 110, 101, 110, 116, 147, 147, 1, 2, 3, 146, 202,
-                63, 166, 102, 102, 202, 64, 108, 204, 205, 129, 165, 84, 117, 112, 108, 101, 172,
-                72, 101, 108, 108, 111, 32, 87, 111, 114, 108, 100, 33
-            ],
+            [
+                &[146, 128, 129][..],
+                &rmp_serde::to_vec(&entity).unwrap(),
+                &[
+                    145, 129, 217, 51, 98, 101, 118, 121, 95, 119, 111, 114, 108, 100, 95, 115,
+                    101, 114, 105, 97, 108, 105, 122, 97, 116, 105, 111, 110, 58, 58, 115, 101,
+                    114, 100, 101, 58, 58, 116, 101, 115, 116, 115, 58, 58, 77, 121, 67, 111, 109,
+                    112, 111, 110, 101, 110, 116, 147, 147, 1, 2, 3, 146, 202, 63, 166, 102, 102,
+                    202, 64, 108, 204, 205, 129, 165, 84, 117, 112, 108, 101, 172, 72, 101, 108,
+                    108, 111, 32, 87, 111, 114, 108, 100, 33,
+                ],
+            ]
+            .concat(),
             buf
         );
 

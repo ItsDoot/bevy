@@ -2,13 +2,20 @@
 
 mod clone;
 mod constants;
+mod delete_lock;
+mod entity;
 mod info;
+mod map;
 mod register;
 mod required;
 
 pub use clone::*;
 pub use constants::*;
+pub(crate) use delete_lock::DeleteLock;
+pub use entity::{IsComponent, OnDespawnComponent};
 pub use info::*;
+pub use map::ComponentMap;
+pub(crate) use map::{DenseComponentMap, ImmutableDenseComponentMap};
 pub use register::*;
 pub use required::*;
 
@@ -21,6 +28,21 @@ use crate::{
 };
 pub use bevy_ecs_macros::Component;
 use core::{fmt::Debug, marker::PhantomData, ops::Deref};
+
+/// Hands out low component ids, for tests that need ids without a [`World`].
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ComponentIds(usize);
+
+#[cfg(test)]
+impl ComponentIds {
+    /// Returns the next low id.
+    pub(crate) fn next_mut(&mut self) -> ComponentId {
+        let id = ComponentId::from_low_index(self.0);
+        self.0 += 1;
+        id
+    }
+}
 
 /// A data type that can be used to store data for an [entity].
 ///
@@ -760,6 +782,11 @@ impl ComponentMutability for Mutable {
 /// struct A;
 /// ```
 #[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "bevy_reflect",
+    derive(bevy_reflect::Reflect),
+    reflect(Debug, PartialEq, Clone)
+)]
 pub enum StorageType {
     /// Provides fast and cache-friendly iteration, but slower addition and removal of components.
     /// This is the default storage type.

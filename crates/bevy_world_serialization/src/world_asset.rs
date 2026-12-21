@@ -3,7 +3,6 @@ use core::any::TypeId;
 use crate::reflect_utils::clone_reflect_value;
 use crate::{DynamicWorld, WorldInstanceSpawnError};
 use bevy_asset::Asset;
-use bevy_ecs::resource::IS_RESOURCE;
 use bevy_ecs::{
     component::ComponentCloneBehavior,
     entity::{Entity, EntityHashMap, SceneEntityMapper},
@@ -12,6 +11,7 @@ use bevy_ecs::{
     relationship::RelationshipHookMode,
     world::World,
 };
+use bevy_ecs::{component::IS_COMPONENT, resource::IS_RESOURCE};
 use bevy_reflect::{TypePath, TypeRegistry};
 
 /// A composition of [`World`] objects.
@@ -75,15 +75,11 @@ impl WorldAsset {
             .get_id(TypeId::of::<DefaultQueryFilters>());
 
         // Resources archetype
-        for (component_id, source_entity) in self.world.resource_entities().iter() {
+        for component_id in self.world.resource_ids() {
             if Some(component_id) == self_dqf_id {
                 continue;
             }
-            if !world
-                .get_entity(source_entity)
-                .ok()
-                .is_some_and(|entity_ref| entity_ref.contains_id(component_id))
-            {
+            if !self.world.contains_resource_by_id(component_id) {
                 continue;
             }
 
@@ -112,18 +108,13 @@ impl WorldAsset {
                 .data::<ReflectComponent>()
                 .expect("ReflectComponent is depended on ReflectResource");
 
-            // check if the resource already exists in the other world, if not spawn it
-            let destination_entity =
-                if let Some(entity) = world.resource_entities().get(component_id) {
-                    entity
-                } else {
-                    world.spawn_empty().id()
-                };
+            // A resource lives on the entity of its component id in each world.
+            let destination_entity = reflect_component.register_component(world).entity();
 
             reflect_component.copy(
                 &self.world,
                 world,
-                source_entity,
+                component_id.entity(),
                 destination_entity,
                 &type_registry,
             );
@@ -131,8 +122,9 @@ impl WorldAsset {
 
         // Ensure that all source world entities have been allocated in the destination
         // world before handling components that may contain references that need mapping.
+        // Resources are handled above, and component entities belong to the source world.
         for archetype in self.world.archetypes().iter() {
-            if archetype.contains(IS_RESOURCE) {
+            if archetype.contains(IS_RESOURCE) || archetype.contains(IS_COMPONENT) {
                 continue;
             }
             for scene_entity in archetype.entities() {
@@ -143,7 +135,7 @@ impl WorldAsset {
         }
 
         for archetype in self.world.archetypes().iter() {
-            if archetype.contains(IS_RESOURCE) {
+            if archetype.contains(IS_RESOURCE) || archetype.contains(IS_COMPONENT) {
                 continue;
             }
             for scene_entity in archetype.entities() {

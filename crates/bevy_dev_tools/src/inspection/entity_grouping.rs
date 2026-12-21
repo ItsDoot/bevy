@@ -1041,12 +1041,13 @@ mod tests {
         // Construct entities directly (no world) so the tie-break inside `NameEntityKey`
         // is exercised without any named component: in an empty world every entity is
         // unnamed, so the name compares equal and the entity itself decides.
+        // The indices are offset past those of the (named) component entities.
         let world = World::new();
         let key = |index: u32, generation: u32| {
             NameEntityKey::new(
                 &world,
                 Entity::from_index_and_generation(
-                    EntityIndex::from_raw_u32(index).unwrap(),
+                    EntityIndex::from_raw_u32(1_000_000 + index).unwrap(),
                     EntityGeneration::from_bits(generation),
                 ),
             )
@@ -1149,19 +1150,39 @@ mod tests {
         assert_pure_hierarchy(&grouping, true);
     }
 
+    /// Registers four distinct components and returns their ids.
+    fn four_component_ids() -> [ComponentId; 4] {
+        #[derive(Component)]
+        struct C0;
+        #[derive(Component)]
+        struct C1;
+        #[derive(Component)]
+        struct C2;
+        #[derive(Component)]
+        struct C3;
+
+        let mut world = World::new();
+        [
+            world.register_component::<C0>(),
+            world.register_component::<C1>(),
+            world.register_component::<C2>(),
+            world.register_component::<C3>(),
+        ]
+    }
+
     #[test]
     fn jaccard_distance_identical_sets_is_zero() {
-        let a: HashSet<ComponentId> = [ComponentId::new(0), ComponentId::new(1)]
-            .into_iter()
-            .collect();
+        let ids = four_component_ids();
+        let a: HashSet<ComponentId> = [ids[0], ids[1]].into_iter().collect();
         let b = a.clone();
         assert_eq!(jaccard_distance(&a, &b), 0.0);
     }
 
     #[test]
     fn jaccard_distance_disjoint_sets_is_one() {
-        let a: HashSet<ComponentId> = [ComponentId::new(0)].into_iter().collect();
-        let b: HashSet<ComponentId> = [ComponentId::new(1)].into_iter().collect();
+        let ids = four_component_ids();
+        let a: HashSet<ComponentId> = [ids[0]].into_iter().collect();
+        let b: HashSet<ComponentId> = [ids[1]].into_iter().collect();
         assert_eq!(jaccard_distance(&a, &b), 1.0);
     }
 
@@ -1174,20 +1195,9 @@ mod tests {
 
     #[test]
     fn jaccard_distance_partial_overlap_matches_expected_fraction() {
-        let a: HashSet<ComponentId> = [
-            ComponentId::new(0),
-            ComponentId::new(1),
-            ComponentId::new(2),
-        ]
-        .into_iter()
-        .collect();
-        let b: HashSet<ComponentId> = [
-            ComponentId::new(1),
-            ComponentId::new(2),
-            ComponentId::new(3),
-        ]
-        .into_iter()
-        .collect();
+        let ids = four_component_ids();
+        let a: HashSet<ComponentId> = [ids[0], ids[1], ids[2]].into_iter().collect();
+        let b: HashSet<ComponentId> = [ids[1], ids[2], ids[3]].into_iter().collect();
         assert_eq!(jaccard_distance(&a, &b), 0.5);
     }
 }

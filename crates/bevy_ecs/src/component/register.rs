@@ -8,59 +8,13 @@ use crate::component::{enforce_no_required_components_recursion, RequiredCompone
 use crate::component::{
     Component, ComponentDescriptor, ComponentId, Components, RequiredComponents, StorageType,
 };
+use crate::entity::EntityAllocator;
 use crate::lifecycle::ComponentHooks;
-
-/// Generates [`ComponentId`]s.
-#[derive(Debug, Default)]
-pub struct ComponentIds {
-    next: bevy_platform::sync::atomic::AtomicUsize,
-}
-
-impl ComponentIds {
-    /// Peeks the next [`ComponentId`] to be generated without generating it.
-    pub fn peek(&self) -> ComponentId {
-        ComponentId::new(
-            self.next
-                .load(bevy_platform::sync::atomic::Ordering::Relaxed),
-        )
-    }
-
-    /// Generates and returns the next [`ComponentId`].
-    pub fn next(&self) -> ComponentId {
-        ComponentId::new(
-            self.next
-                .fetch_add(1, bevy_platform::sync::atomic::Ordering::Relaxed),
-        )
-    }
-
-    /// Peeks the next [`ComponentId`] to be generated without generating it.
-    pub fn peek_mut(&mut self) -> ComponentId {
-        ComponentId::new(*self.next.get_mut())
-    }
-
-    /// Generates and returns the next [`ComponentId`].
-    pub fn next_mut(&mut self) -> ComponentId {
-        let id = self.next.get_mut();
-        let result = ComponentId::new(*id);
-        *id += 1;
-        result
-    }
-
-    /// Returns the number of [`ComponentId`]s generated.
-    pub fn len(&self) -> usize {
-        self.peek().index()
-    }
-
-    /// Returns true if and only if no ids have been generated.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
 
 /// A [`Components`] wrapper that enables additional features, like registration.
 pub struct ComponentsRegistrator<'w> {
     pub(super) components: &'w mut Components,
-    pub(super) ids: &'w mut ComponentIds,
+    pub(super) allocator: &'w EntityAllocator,
     pub(super) recursion_check_stack: Vec<ComponentId>,
 }
 
@@ -77,14 +31,20 @@ impl<'w> ComponentsRegistrator<'w> {
     ///
     /// # Safety
     ///
-    /// The [`Components`] and [`ComponentIds`] must match.
+    /// The [`Components`] and [`EntityAllocator`] must match.
     /// For example, they must be from the same world.
-    pub unsafe fn new(components: &'w mut Components, ids: &'w mut ComponentIds) -> Self {
+    pub unsafe fn new(components: &'w mut Components, allocator: &'w EntityAllocator) -> Self {
         Self {
             components,
-            ids,
+            allocator,
             recursion_check_stack: Vec::new(),
         }
+    }
+
+    /// Allocates a new [`ComponentId`].
+    #[inline]
+    fn alloc_id(&self) -> ComponentId {
+        ComponentId::from_entity_unchecked(self.allocator.alloc_component_id())
     }
 
     /// Converts this [`ComponentsRegistrator`] into a [`ComponentsQueuedRegistrator`].
@@ -92,7 +52,7 @@ impl<'w> ComponentsRegistrator<'w> {
     /// It is generally not a good idea to queue a registration when you can instead register directly on this type.
     pub fn as_queued(&self) -> ComponentsQueuedRegistrator<'_> {
         // SAFETY: ensured by the caller that created self.
-        unsafe { ComponentsQueuedRegistrator::new(self.components, self.ids) }
+        unsafe { ComponentsQueuedRegistrator::new(self.components, self.allocator) }
     }
 
     /// Applies every queued registration.
@@ -192,7 +152,7 @@ impl<'w> ComponentsRegistrator<'w> {
             return registrator.register(self);
         }
 
-        let id = self.ids.next_mut();
+        let id = self.alloc_id();
         // SAFETY: The component is not currently registered, and the id is fresh.
         unsafe {
             self.register_component_unchecked(
@@ -242,15 +202,7 @@ impl<'w> ComponentsRegistrator<'w> {
         self.recursion_check_stack.pop();
 
         // SAFETY: we just inserted it in `register_component_inner`
-        let info = unsafe {
-            &mut self
-                .components
-                .components
-                .get_mut(id.index())
-                .unwrap_unchecked()
-                .as_mut()
-                .unwrap_unchecked()
-        };
+        let info = unsafe { &mut self.components.components.get_mut(id).unwrap_unchecked() };
 
         update_from_component(&mut info.hooks);
 
@@ -279,7 +231,7 @@ impl<'w> ComponentsRegistrator<'w> {
         &mut self,
         descriptor: ComponentDescriptor,
     ) -> ComponentId {
-        let id = self.ids.next_mut();
+        let id = self.alloc_id();
         // SAFETY: The id is fresh.
         unsafe {
             self.components.register_component_inner(id, descriptor);
@@ -328,7 +280,7 @@ impl<'w> ComponentsRegistrator<'w> {
             return registrator.register(self);
         }
 
-        let id = self.ids.next_mut();
+        let id = self.alloc_id();
         // SAFETY: The resource is not currently registered, the id is fresh, and the [`ComponentDescriptor`] matches the [`TypeId`]
         unsafe {
             self.components
@@ -425,7 +377,7 @@ impl Debug for QueuedComponents {
 #[derive(Clone, Copy)]
 pub struct ComponentsQueuedRegistrator<'w> {
     components: &'w Components,
-    ids: &'w ComponentIds,
+    allocator: &'w EntityAllocator,
 }
 
 impl Deref for ComponentsQueuedRegistrator<'_> {
@@ -441,10 +393,19 @@ impl<'w> ComponentsQueuedRegistrator<'w> {
     ///
     /// # Safety
     ///
-    /// The [`Components`] and [`ComponentIds`] must match.
+    /// The [`Components`] and [`EntityAllocator`] must match.
     /// For example, they must be from the same world.
-    pub unsafe fn new(components: &'w Components, ids: &'w ComponentIds) -> Self {
-        Self { components, ids }
+    pub unsafe fn new(components: &'w Components, allocator: &'w EntityAllocator) -> Self {
+        Self {
+            components,
+            allocator,
+        }
+    }
+
+    /// Allocates a new [`ComponentId`].
+    #[inline]
+    fn alloc_id(&self) -> ComponentId {
+        ComponentId::from_entity_unchecked(self.allocator.alloc_component_id())
     }
 
     /// Queues this function to run as a component registrator if the given
@@ -467,7 +428,7 @@ impl<'w> ComponentsQueuedRegistrator<'w> {
             .entry(type_id)
             .or_insert_with(|| {
                 // SAFETY: The id was just generated.
-                unsafe { QueuedRegistration::new(self.ids.next(), descriptor, func) }
+                unsafe { QueuedRegistration::new(self.alloc_id(), descriptor, func) }
             })
             .id
     }
@@ -478,7 +439,7 @@ impl<'w> ComponentsQueuedRegistrator<'w> {
         descriptor: ComponentDescriptor,
         func: fn(&mut ComponentsRegistrator, ComponentId, ComponentDescriptor),
     ) -> ComponentId {
-        let id = self.ids.next();
+        let id = self.alloc_id();
         self.components
             .queued
             .write()

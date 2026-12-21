@@ -333,7 +333,7 @@ fn a_resource_written_between_refreshes_is_marked() {
     app.world_mut().spawn((InspectorUi, InspectorDetailsBody));
     app.init_resource::<Gauge>();
     let id = app.world().component_id::<Gauge>().unwrap();
-    let gauge = app.world().resource_entities().get(id).unwrap();
+    let gauge = app.world().resource_entity_by_id(id).unwrap();
     select(
         &mut app,
         Some(InspectableEntity::new(gauge, InspectorSource::Local)),
