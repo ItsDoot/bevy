@@ -245,6 +245,11 @@ pub unsafe trait WorldQuery {
     /// returns `true` if any element does; `Option`, `AnyOf` and `Or` return `false`. Returning
     /// `false` is always correct, and is the default.
     ///
+    /// [`matches_storage`](Self::matches_storage) keeps such tables out of the matched tables
+    /// of an updated [`QueryState`](crate::query::QueryState). This check still skips them on
+    /// paths that do not update the state, and lets the compiler drop per-entity checks that
+    /// the storage already decided.
+    ///
     /// [`QueryData::fetch`]: crate::query::QueryData::fetch
     /// [`QueryFilter::filter_fetch`]: crate::query::QueryFilter::filter_fetch
     /// [`set_table`]: Self::set_table
@@ -252,6 +257,35 @@ pub unsafe trait WorldQuery {
     #[inline]
     fn storage_matches_nothing(_fetch: &Self::Fetch<'_>) -> bool {
         false
+    }
+
+    /// Returns `false` if no entity of `archetype` can match this query, given what it resolved
+    /// per storage in [`update_archetypes`]. The [`QueryState`](crate::query::QueryState) then
+    /// leaves the archetype out of its matched archetypes and tables.
+    ///
+    /// The query state calls this for archetypes that [`matches_component_set`] accepts, after
+    /// [`update_archetypes`]. A traversal term like [`Up`](crate::query::Up) that resolves its
+    /// source per table returns `false` for a table with no source. A tuple returns `false` if
+    /// any element does; `Option`, `AnyOf` and `Or` return `true`. Returning `true` is always
+    /// correct, and is the default.
+    ///
+    /// [`update_archetypes`]: Self::update_archetypes
+    /// [`matches_component_set`]: Self::matches_component_set
+    #[inline]
+    fn matches_storage(_state: &Self::State, _archetype: &Archetype) -> bool {
+        true
+    }
+
+    /// Returns a counter that changes whenever [`matches_storage`] may return a different value
+    /// for an archetype it was already asked about. When it changes, the
+    /// [`QueryState`](crate::query::QueryState) matches every archetype again.
+    ///
+    /// A query made of other queries returns the wrapping sum of theirs. The default is `0`.
+    ///
+    /// [`matches_storage`]: Self::matches_storage
+    #[inline]
+    fn rematch_generation(_state: &Self::State) -> u32 {
+        0
     }
 }
 
@@ -388,6 +422,18 @@ macro_rules! impl_tuple_world_query {
             fn storage_matches_nothing(fetch: &Self::Fetch<'_>) -> bool {
                 let ($($name,)*) = fetch;
                 false $(|| $name::storage_matches_nothing($name))*
+            }
+
+            #[inline]
+            fn matches_storage(state: &Self::State, _archetype: &Archetype) -> bool {
+                let ($($name,)*) = state;
+                true $(&& $name::matches_storage($name, _archetype))*
+            }
+
+            #[inline]
+            fn rematch_generation(state: &Self::State) -> u32 {
+                let ($($name,)*) = state;
+                0u32 $(.wrapping_add($name::rematch_generation($name)))*
             }
         }
     };

@@ -3811,6 +3811,11 @@ unsafe impl<T: WorldQuery> WorldQuery for Option<T> {
         T::update_archetypes(state, world);
     }
 
+    #[inline]
+    fn rematch_generation(state: &Self::State) -> u32 {
+        T::rematch_generation(state)
+    }
+
     fn init_match_terms(state: &mut Self::State, terms: &mut Vec<MatchTerm>) {
         let start = terms.len();
         T::init_match_terms(state, terms);
@@ -4385,6 +4390,11 @@ macro_rules! impl_anytuple_fetch {
                 <($(Option<$name>,)*)>::update_archetypes(state, world);
             }
 
+            #[inline]
+            fn rematch_generation(state: &Self::State) -> u32 {
+                <($(Option<$name>,)*)>::rematch_generation(state)
+            }
+
             fn init_match_terms(state: &mut Self::State, terms: &mut Vec<MatchTerm>) {
                 <($(Option<$name>,)*)>::init_match_terms(state, terms);
             }
@@ -4636,6 +4646,16 @@ unsafe impl<D: QueryData> WorldQuery for NopWorldQuery<D> {
 
     fn update_archetypes(state: &mut Self::State, world: UnsafeWorldCell) {
         D::update_archetypes(state, world);
+    }
+
+    #[inline]
+    fn matches_storage(state: &Self::State, archetype: &Archetype) -> bool {
+        D::matches_storage(state, archetype)
+    }
+
+    #[inline]
+    fn rematch_generation(state: &Self::State) -> u32 {
+        D::rematch_generation(state)
     }
 }
 

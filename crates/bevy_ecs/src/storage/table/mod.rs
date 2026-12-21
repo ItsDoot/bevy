@@ -814,6 +814,15 @@ impl Tables {
             .map(|(_, table)| table)
     }
 
+    /// Returns `true` if `id` names a live table: a slot of a freed table that was not reused
+    /// is not live.
+    #[inline]
+    pub(crate) fn is_live(&self, id: TableId) -> bool {
+        self.tables
+            .get(id.as_usize())
+            .is_some_and(|table| !Self::is_vacant(id, table))
+    }
+
     /// A vacant table has no columns. Only [`TableId::empty`] is a live table without columns.
     #[inline]
     fn is_vacant(id: TableId, table: &Table) -> bool {

@@ -176,6 +176,12 @@ impl MatchCache {
         true
     }
 
+    /// Drops the rows of every archetype.
+    pub(crate) fn clear(&mut self) {
+        self.ids.clear();
+        self.ranges.clear();
+    }
+
     /// Drops the rows of the archetypes for which `keep` returns `false`. The rows that are kept
     /// are compacted once more than half of the stored rows were dropped.
     pub(crate) fn retain_archetypes(&mut self, keep: impl Fn(ArchetypeId) -> bool) {

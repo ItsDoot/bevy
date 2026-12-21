@@ -95,6 +95,12 @@ pub(super) union StorageId {
 pub struct QueryState<D: QueryData, F: QueryFilter = ()> {
     world_id: WorldId,
     pub(crate) archetype_generation: ArchetypeGeneration,
+    /// The [`WorldQuery::rematch_generation`] of `D` plus that of `F` when the matched
+    /// archetypes were last rebuilt.
+    rematch_generation: u32,
+    /// The number of times the matched archetypes were rebuilt.
+    #[cfg(test)]
+    pub(crate) rematches: usize,
     /// Metadata about the [`Table`](crate::storage::Table)s matched by this query.
     pub(crate) matched_tables: FixedBitSet,
     /// Metadata about the [`Archetype`]s matched by this query.
@@ -148,6 +154,9 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         let QueryState {
             world_id,
             archetype_generation,
+            rematch_generation,
+            #[cfg(test)]
+            rematches,
             matched_tables,
             matched_archetypes,
             component_access,
@@ -164,6 +173,9 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         QueryState {
             world_id,
             archetype_generation,
+            rematch_generation,
+            #[cfg(test)]
+            rematches,
             matched_tables,
             matched_archetypes,
             component_access,
@@ -220,6 +232,11 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     }
 
     /// Returns the tables matched by this query.
+    ///
+    /// With traversal terms such as [`Up<D, Pair<R>>`](crate::query::Up), whether a table
+    /// matches depends on other entities: a table whose entities have no source is not matched.
+    /// The matched tables and archetypes are then rebuilt by the next update after such a
+    /// source changes.
     pub fn matched_tables(&self) -> impl Iterator<Item = TableId> + '_ {
         self.matched_tables.ones().map(TableId::from_usize)
     }
@@ -338,6 +355,9 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         Self {
             world_id: world.id(),
             archetype_generation: ArchetypeGeneration::initial(),
+            rematch_generation: Self::term_rematch_generation(&fetch_state, &filter_state),
+            #[cfg(test)]
+            rematches: 0,
             matched_storage_ids: Vec::new(),
             is_dense,
             fetch_state,
@@ -390,6 +410,9 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         let mut state = Self {
             world_id: builder.world().id(),
             archetype_generation: ArchetypeGeneration::initial(),
+            rematch_generation: Self::term_rematch_generation(&fetch_state, &filter_state),
+            #[cfg(test)]
+            rematches: 0,
             matched_storage_ids: Vec::new(),
             is_dense,
             fetch_state,
@@ -762,7 +785,10 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// [manual methods](Self#manual-methods).
     ///
     /// The update drops the matched archetypes that were freed, in time linear in the number of
-    /// matched archetypes, then matches the archetypes created since the last update.
+    /// matched archetypes, then matches the archetypes created since the last update. If a term
+    /// may now decide differently for archetypes it already matched (see
+    /// [`WorldQuery::rematch_generation`]), as a traversal term does after a source changes,
+    /// every archetype is matched again instead.
     ///
     /// If you have an [`UnsafeWorldCell`] instead of `&World`, consider using [`QueryState::update_archetypes_unsafe_world_cell`].
     ///
@@ -792,6 +818,13 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         self.validate_world(world.id());
         D::update_archetypes(&mut self.fetch_state, world);
         F::update_archetypes(&mut self.filter_state, world);
+        let rematch_generation =
+            Self::term_rematch_generation(&self.fetch_state, &self.filter_state);
+        if rematch_generation != self.rematch_generation {
+            // Archetypes already matched may not match anymore, and the reverse.
+            self.rematch_generation = rematch_generation;
+            self.clear_matched_archetypes();
+        }
         let archetypes = world.archetypes();
         // skip if we are already up to date
         if self.archetype_generation == archetypes.generation() {
@@ -834,6 +867,25 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
                     self.new_archetype(&archetypes[archetype_id]);
                 }
             }
+        }
+    }
+
+    /// The sum of the [`WorldQuery::rematch_generation`] of `D` and `F`.
+    fn term_rematch_generation(fetch_state: &D::State, filter_state: &F::State) -> u32 {
+        D::rematch_generation(fetch_state).wrapping_add(F::rematch_generation(filter_state))
+    }
+
+    /// Forgets every matched archetype and table, so that the next update matches every
+    /// archetype again.
+    fn clear_matched_archetypes(&mut self) {
+        self.matched_archetypes.clear();
+        self.matched_tables.clear();
+        self.matched_storage_ids.clear();
+        self.matches.clear();
+        self.archetype_generation = ArchetypeGeneration::initial();
+        #[cfg(test)]
+        {
+            self.rematches += 1;
         }
     }
 
@@ -933,6 +985,8 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         if D::matches_component_set(&self.fetch_state, &|id| archetype.matches_id(id))
             && F::matches_component_set(&self.filter_state, &|id| archetype.matches_id(id))
             && self.matches_component_set(&|id| archetype.matches_id(id))
+            && D::matches_storage(&self.fetch_state, archetype)
+            && F::matches_storage(&self.filter_state, archetype)
         {
             let archetype_index = archetype.id().index();
             if !self.matched_archetypes.contains(archetype_index) {
@@ -1050,6 +1104,12 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         QueryState {
             world_id: self.world_id,
             archetype_generation: self.archetype_generation,
+            rematch_generation: QueryState::<NewD, NewF>::term_rematch_generation(
+                &fetch_state,
+                &filter_state,
+            ),
+            #[cfg(test)]
+            rematches: 0,
             matched_storage_ids: self.matched_storage_ids.clone(),
             is_dense,
             fetch_state,
@@ -1209,6 +1269,12 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         QueryState {
             world_id: self.world_id,
             archetype_generation: self.archetype_generation,
+            rematch_generation: QueryState::<NewD, NewF>::term_rematch_generation(
+                &new_fetch_state,
+                &new_filter_state,
+            ),
+            #[cfg(test)]
+            rematches: 0,
             matched_storage_ids,
             is_dense,
             fetch_state: new_fetch_state,

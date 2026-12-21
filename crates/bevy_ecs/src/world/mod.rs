@@ -3605,6 +3605,7 @@ impl World {
         }
         self.components.queue_all_spawns();
         self.spawn_component_entities();
+        self.archetypes.traversal.note_clear();
     }
 
     /// Clears all resources in this [`World`].

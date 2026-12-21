@@ -70,9 +70,12 @@ use core::{iter, marker::PhantomData};
 ///   entity, in `O(depth)`. Consecutive entities with the same parent share one walk.
 /// - [`Pair<R>`], for a pair relationship `R` with [`Traversable`]. Pairs are part of the
 ///   archetype, so the source is the same for every entity of a table. It is resolved once per
-///   table and cached in the query state. It is resolved again only after an entity that is
-///   the target of a pair of a traversable relationship is despawned, or gains or loses a pair
-///   of `R` or a component that `D` matches on (see [`Archetypes::traversal_generations`]).
+///   table and cached in the query state, and tables without a source are left out of the
+///   query's matched tables. Every table is resolved again, and the query's matched tables
+///   rebuilt, only after an entity that is the target of a pair of a traversable relationship
+///   gains or loses a pair of `R` or a component that `D` matches on, or a target of a pair of
+///   `R` is despawned (see [`Archetypes::traversal_generations`]). When tables are freed, only
+///   their slots are resolved again.
 ///
 /// ```
 /// # use bevy_ecs::{component::{PairIsTag, Traversable}, prelude::*, query::{Pair, Up}};
@@ -167,10 +170,12 @@ pub unsafe trait UpRelationship: sealed::Sealed {
     /// points at it after [`Self::set_table`] or [`Self::set_archetype`].
     const PER_STORAGE: bool;
 
+    /// Creates the state, given the state of the inner term `D`.
     #[doc(hidden)]
-    fn init_state(world: &mut World) -> Self::State;
+    fn init_state<D: WorldQuery>(world: &mut World, inner: &D::State) -> Self::State;
+    /// Creates the state, given the state of the inner term `D`.
     #[doc(hidden)]
-    fn get_state(components: &Components) -> Option<Self::State>;
+    fn get_state<D: WorldQuery>(components: &Components, inner: &D::State) -> Option<Self::State>;
     /// Adds the access to the iterated entity, with a `With` filter for the relationship.
     #[doc(hidden)]
     fn update_component_access(state: &Self::State, access: &mut FilteredAccess);
@@ -196,6 +201,14 @@ pub unsafe trait UpRelationship: sealed::Sealed {
         inner: &D::State,
         world: UnsafeWorldCell,
     );
+    /// Whether entities of `archetype` may have a source, as resolved by the last
+    /// [`Self::update_archetypes`]. `true` for storages it did not resolve.
+    #[doc(hidden)]
+    fn matches_storage(state: &Self::State, archetype: &Archetype) -> bool;
+    /// Changes whenever [`Self::matches_storage`] may change for an archetype it was already
+    /// asked about.
+    #[doc(hidden)]
+    fn rematch_generation(state: &Self::State) -> u32;
     #[doc(hidden)]
     fn iter_access(state: &Self::State) -> impl Iterator<Item = EcsAccessType<'_>>;
     #[doc(hidden)]
@@ -284,11 +297,11 @@ unsafe impl<R: Relationship> UpRelationship for R {
     const IS_DENSE: bool = <&R as WorldQuery>::IS_DENSE;
     const PER_STORAGE: bool = false;
 
-    fn init_state(world: &mut World) -> ComponentId {
+    fn init_state<D: WorldQuery>(world: &mut World, _inner: &D::State) -> ComponentId {
         <&R as WorldQuery>::init_state(world)
     }
 
-    fn get_state(components: &Components) -> Option<ComponentId> {
+    fn get_state<D: WorldQuery>(components: &Components, _inner: &D::State) -> Option<ComponentId> {
         <&R as WorldQuery>::get_state(components)
     }
 
@@ -314,6 +327,15 @@ unsafe impl<R: Relationship> UpRelationship for R {
     }
 
     fn update_archetypes<D: WorldQuery>(_: &mut ComponentId, _: &D::State, _: UnsafeWorldCell) {}
+
+    // The walk runs per entity, so nothing is resolved per storage.
+    fn matches_storage(_: &ComponentId, _: &Archetype) -> bool {
+        true
+    }
+
+    fn rematch_generation(_: &ComponentId) -> u32 {
+        0
+    }
 
     fn iter_access(&state: &ComponentId) -> impl Iterator<Item = EcsAccessType<'_>> {
         iter::once(EcsAccessType::Component(EcsAccessLevel::Read(state)))
@@ -479,36 +501,37 @@ enum Visit {
 #[doc(hidden)]
 pub struct PairUpState {
     pairs: PairsState,
-    /// Whether `R` was checked for `Traversable`, and `tracked` filled.
+    /// Whether `R` was checked for `Traversable`.
     checked: bool,
     /// The source of each table, indexed by [`TableId`].
     sources: Vec<UpSource>,
     /// [`TraversalGenerations::any`] when `sources` was last updated.
     any: u32,
-    /// [`TraversalGenerations::despawns`] when `sources` was last updated.
-    despawns: u32,
     /// The ids the sources depend on, `(R, *)` and those of `D`, each with its
-    /// [`TraversalGenerations::id`] when `sources` was last updated.
+    /// [`TraversalGenerations::id`] when `sources` was last updated. They are watched.
     tracked: Vec<(ComponentId, u32)>,
-    /// Whether `D` accesses every component, so that any change to a target may change the
-    /// sources.
+    /// Whether any change to a target may change the sources: `D` accesses every component, or
+    /// the state was created without the world, which could not watch `tracked`.
     track_all: bool,
     /// [`Archetypes::generation`] when `sources` was last updated.
     archetype_generation: ArchetypeGeneration,
     /// Walks memoized within one update. Kept to reuse its allocation.
     visits: EntityHashMap<Visit>,
+    /// Incremented whenever `sources` is reset, which may change the source of a table that
+    /// was resolved before. See [`WorldQuery::rematch_generation`].
+    rematch: u32,
     /// The number of times `sources` was reset.
     #[cfg(test)]
     rebuilds: usize,
 }
 
 impl PairUpState {
-    /// Records the ids that the sources depend on: `(R, *)`, which the walk follows, and the
-    /// ids in the access and filters of `D`, which decide where the walk stops.
+    /// Watches and records the ids that the sources depend on: `(R, *)`, which the walk
+    /// follows, and the ids in the access and filters of `D`, which decide where the walk stops.
     ///
     /// `D::matches_component_set` is assumed to test only ids in its access and filters, as
     /// every term in this crate does.
-    fn track<D: WorldQuery>(&mut self, inner: &D::State, generations: &TraversalGenerations) {
+    fn track<D: WorldQuery>(&mut self, inner: &D::State, generations: &mut TraversalGenerations) {
         let mut access = FilteredAccess::default();
         D::update_component_access(inner, &mut access);
         let mut ids: Vec<ComponentId> = vec![self.pairs.wildcard];
@@ -524,9 +547,11 @@ impl PairUpState {
         ids.extend(access.without_filters());
         ids.sort_unstable();
         ids.dedup();
+        for &id in &ids {
+            generations.watch(id);
+        }
         self.tracked = ids.into_iter().map(|id| (id, generations.id(id))).collect();
         self.any = generations.any();
-        self.despawns = generations.despawns();
     }
 
     /// Returns whether a change to a target since the last update may have changed the
@@ -536,8 +561,7 @@ impl PairUpState {
             return false;
         }
         self.any = generations.any();
-        let mut changed = self.track_all || self.despawns != generations.despawns();
-        self.despawns = generations.despawns();
+        let mut changed = self.track_all;
         for (id, generation) in &mut self.tracked {
             let current = generations.id(*id);
             if *generation != current {
@@ -559,11 +583,11 @@ impl PairUpState {
             checked: false,
             sources: Vec::new(),
             any: 0,
-            despawns: 0,
             tracked: Vec::new(),
             track_all: false,
             archetype_generation: ArchetypeGeneration::initial(),
             visits: EntityHashMap::default(),
+            rematch: 0,
             #[cfg(test)]
             rebuilds: 0,
         }
@@ -637,12 +661,18 @@ unsafe impl<R: Component> UpRelationship for Pair<R> {
     const IS_DENSE: bool = true;
     const PER_STORAGE: bool = true;
 
-    fn init_state(world: &mut World) -> PairUpState {
-        PairUpState::new::<R>(PairsState::init::<R>(world))
+    fn init_state<D: WorldQuery>(world: &mut World, inner: &D::State) -> PairUpState {
+        let mut state = PairUpState::new::<R>(PairsState::init::<R>(world));
+        state.track::<D>(inner, &mut world.archetypes.traversal);
+        state
     }
 
-    fn get_state(components: &Components) -> Option<PairUpState> {
-        PairsState::get::<R>(components).map(PairUpState::new::<R>)
+    fn get_state<D: WorldQuery>(components: &Components, _inner: &D::State) -> Option<PairUpState> {
+        let mut state = PairUpState::new::<R>(PairsState::get::<R>(components)?);
+        // Without the world, the ids cannot be watched: any change to a target may change the
+        // sources.
+        state.track_all = true;
+        Some(state)
     }
 
     fn update_component_access(state: &PairUpState, access: &mut FilteredAccess) {
@@ -675,14 +705,14 @@ unsafe impl<R: Component> UpRelationship for Pair<R> {
                 "`{}` is not `Traversable`; insert `Traversable` on its component entity before following its pairs with `Up`",
                 DebugName::type_name::<R>()
             );
-            state.track::<D>(inner, world.archetypes().traversal_generations());
             state.checked = true;
         }
         let archetypes = world.archetypes();
-        let rebuild = state.targets_changed(archetypes.traversal_generations())
-            || archetypes.last_removal() > state.archetype_generation;
+        let rebuild = state.targets_changed(archetypes.traversal_generations());
+        let removed = !rebuild && archetypes.last_removal() > state.archetype_generation;
         let since = if rebuild {
             state.sources.fill(UpSource::Unknown);
+            state.rematch = state.rematch.wrapping_add(1);
             #[cfg(test)]
             {
                 state.rebuilds += 1;
@@ -692,10 +722,29 @@ unsafe impl<R: Component> UpRelationship for Pair<R> {
             state.archetype_generation
         };
         state.archetype_generation = archetypes.generation();
-        let Some(record) = archetypes.component_index().get(state.pairs.wildcard) else {
-            return;
-        };
-        let new = record.since(since);
+        let new = archetypes
+            .component_index()
+            .get(state.pairs.wildcard)
+            .map_or(&[][..], |record| record.since(since));
+        if removed {
+            // Tables were freed, and their slots may hold other tables now or later. Sources are
+            // entities, so no other table's source depends on a freed table, and the query state
+            // drops the freed archetypes itself: only the stale slots are reset.
+            // SAFETY: Only table metadata is read.
+            let tables = &unsafe { world.storages() }.tables;
+            for (index, source) in state.sources.iter_mut().enumerate() {
+                if *source != UpSource::Unknown && !tables.is_live(TableId::from_usize(index)) {
+                    *source = UpSource::Unknown;
+                }
+            }
+            // A slot reused since the last update holds the table of a new archetype.
+            for &archetype_id in new {
+                let table = archetypes[archetype_id].table_id().as_usize();
+                if let Some(source) = state.sources.get_mut(table) {
+                    *source = UpSource::Unknown;
+                }
+            }
+        }
         if new.is_empty() {
             return;
         }
@@ -719,6 +768,14 @@ unsafe impl<R: Component> UpRelationship for Pair<R> {
             }
         }
         state.visits.clear();
+    }
+
+    fn matches_storage(state: &PairUpState, archetype: &Archetype) -> bool {
+        state.sources.get(archetype.table_id().as_usize()) != Some(&UpSource::Missing)
+    }
+
+    fn rematch_generation(state: &PairUpState) -> u32 {
+        state.rematch
     }
 
     fn iter_access(_state: &PairUpState) -> impl Iterator<Item = EcsAccessType<'_>> {
@@ -999,13 +1056,13 @@ unsafe impl<D: WorldQuery, R: UpRelationship> WorldQuery for Up<D, R> {
 
     fn init_state(world: &mut World) -> Self::State {
         let inner = D::init_state(world);
-        let relationship = R::init_state(world);
+        let relationship = R::init_state::<D>(world, &inner);
         UpState::new::<D>(world.components(), inner, relationship)
     }
 
     fn get_state(components: &Components) -> Option<Self::State> {
         let inner = D::get_state(components)?;
-        let relationship = R::get_state(components)?;
+        let relationship = R::get_state::<D>(components, &inner)?;
         Some(UpState::new::<D>(components, inner, relationship))
     }
 
@@ -1033,6 +1090,14 @@ unsafe impl<D: WorldQuery, R: UpRelationship> WorldQuery for Up<D, R> {
     #[inline]
     fn storage_matches_nothing(fetch: &Self::Fetch<'_>) -> bool {
         fetch.up_storage_matches_nothing()
+    }
+
+    fn matches_storage(state: &Self::State, archetype: &Archetype) -> bool {
+        R::matches_storage(&state.relationship, archetype)
+    }
+
+    fn rematch_generation(state: &Self::State) -> u32 {
+        D::rematch_generation(&state.inner).wrapping_add(R::rematch_generation(&state.relationship))
     }
 }
 
@@ -1277,6 +1342,19 @@ unsafe impl<D: WorldQuery, R: UpRelationship> WorldQuery for SelfUp<D, R> {
             fetch.up_storage_matches_nothing()
         }
     }
+
+    fn matches_storage(state: &Self::State, archetype: &Archetype) -> bool {
+        // As in `set_archetype`: `D` is read on the entity itself if the archetype matches it.
+        if D::matches_component_set(&state.inner, &|id| archetype.matches_id(id)) {
+            D::matches_storage(&state.inner, archetype)
+        } else {
+            R::matches_storage(&state.relationship, archetype)
+        }
+    }
+
+    fn rematch_generation(state: &Self::State) -> u32 {
+        <Up<D, R> as WorldQuery>::rematch_generation(state)
+    }
 }
 
 // SAFETY: `D` is read-only, so `Self::ReadOnly` is `Self`. A mutable `D` would conflict with
@@ -1380,12 +1458,15 @@ unsafe impl<F: QueryFilter, R: UpRelationship> QueryFilter for SelfUp<F, R> {
 }
 
 #[cfg(test)]
+mod differential;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
         component::{Exclusive, OnDespawnTarget, PairIsTag, Traversable},
         prelude::*,
-        query::PairMatch,
+        query::{PairMatch, QueryEntityError},
         system::RunSystemOnce,
     };
     use alloc::{vec, vec::Vec};
@@ -2162,6 +2243,334 @@ mod tests {
         // Only the rows of `b` and `c` for the four iterations of `Up`, and `a`, `b` and `c` for
         // `SelfUp`: none of the ten rows without a source.
         assert_eq!(FETCHES.load(Ordering::Relaxed), 4 * 2 + 3);
+    }
+
+    // 11: revalidation of the query cache.
+
+    fn table_of(world: &World, entity: Entity) -> TableId {
+        world.entity(entity).archetype().table_id()
+    }
+
+    fn rematches<D: QueryData, F: QueryFilter>(q: &QueryState<D, F>) -> usize {
+        q.rematches
+    }
+
+    #[test]
+    fn tables_without_a_source_are_not_matched() {
+        let (mut world, [a, b, c]) = pair_hierarchy();
+        let orphan = world.spawn_empty().id();
+        let d = world.spawn(Other(0)).insert_pair(orphan, Under).id();
+        let mut q = world.query::<PairUp>();
+        q.update_archetypes(&world);
+        assert!(!q.matched_tables().any(|t| t == table_of(&world, d)));
+        assert!(q.matched_tables().any(|t| t == table_of(&world, c)));
+        assert!(matches!(
+            q.get(&world, d),
+            Err(QueryEntityError::QueryDoesNotMatch(..))
+        ));
+
+        world.entity_mut(orphan).insert(Position(4.0));
+        assert_eq!(
+            pair_sources(&world, &mut q),
+            sorted(vec![(b, a), (c, a), (d, orphan)])
+        );
+        assert!(q.matched_tables().any(|t| t == table_of(&world, d)));
+    }
+
+    #[test]
+    fn the_source_moves_up_and_down() {
+        let (mut world, [a, b, c]) = pair_hierarchy();
+        let root = world.spawn(Position(9.0)).id();
+        world.entity_mut(a).insert_pair(root, Under);
+        let mut q = world.query::<PairUp>();
+        assert_eq!(
+            pair_sources(&world, &mut q),
+            sorted(vec![(a, root), (b, a), (c, a)])
+        );
+        // The source loses `Position`: the tables move up to the grandparent.
+        world.entity_mut(a).remove::<Position>();
+        assert_eq!(
+            pair_sources(&world, &mut q),
+            sorted(vec![(a, root), (b, root), (c, root)])
+        );
+        // Then nothing is left above: the tables leave the cache.
+        world.entity_mut(root).remove::<Position>();
+        assert_eq!(pair_sources(&world, &mut q), vec![]);
+        assert_eq!(q.matched_tables().count(), 0);
+        // A middle node gains `Position`: it becomes the source.
+        world.entity_mut(b).insert(Position(2.0));
+        assert_eq!(pair_sources(&world, &mut q), vec![(c, b)]);
+        assert_eq!(
+            q.matched_tables().collect::<Vec<_>>(),
+            vec![table_of(&world, c)]
+        );
+    }
+
+    #[test]
+    fn optional_and_self_up_keep_their_tables() {
+        let (mut world, [a, b, c]) = pair_hierarchy();
+        world.entity_mut(a).remove::<Position>();
+        let mut optional = world.query::<(Entity, Option<Up<&Position, Pair<Under>>>)>();
+        optional.update_archetypes(&world);
+        for e in [b, c] {
+            assert!(optional.matched_tables().any(|t| t == table_of(&world, e)));
+            assert!(optional.get(&world, e).unwrap().1.is_none());
+        }
+        // `c` has `Position` and no source; `b` has neither.
+        let mut self_up = world.query::<(Entity, SelfUp<&Position, Pair<Under>>)>();
+        let lone = world.spawn(Position(5.0)).id();
+        let items = sorted(self_up.iter(&world).map(|(e, p)| (e, p.source())).collect());
+        assert_eq!(items, sorted(vec![(c, c), (lone, lone)]));
+        assert!(!self_up.matched_tables().any(|t| t == table_of(&world, b)));
+    }
+
+    #[test]
+    fn one_rematch_per_rebuild() {
+        let (mut world, [a, b, c]) = pair_hierarchy();
+        let mut q = world.query::<PairUp>();
+        q.update_archetypes(&world);
+        let (rebuilt, rematched) = (rebuilds(&q), rematches(&q));
+        // New archetypes and changes that no source depends on.
+        world.spawn(Other(1)).insert_pair(b, Under);
+        world.entity_mut(a).insert(Hidden);
+        world.spawn(Position(0.0));
+        q.update_archetypes(&world);
+        assert_eq!((rebuilds(&q), rematches(&q)), (rebuilt, rematched));
+        // A source changes.
+        world.entity_mut(b).insert(Position(2.0));
+        q.update_archetypes(&world);
+        q.update_archetypes(&world);
+        assert_eq!((rebuilds(&q), rematches(&q)), (rebuilt + 1, rematched + 1));
+        assert_eq!(q.get(&world, c).unwrap().1.source(), b);
+    }
+
+    #[test]
+    fn par_iter_agrees_with_iter_after_a_rematch() {
+        use std::sync::Mutex;
+        let (mut world, [a, ..]) = pair_hierarchy();
+        let mut mids = Vec::new();
+        for i in 0..50 {
+            let mid = world.spawn(Other(i)).insert_pair(a, Under).id();
+            world.spawn(Position(0.0)).insert_pair(mid, Under);
+            mids.push(mid);
+        }
+        let mut q = world.query::<PairUp>();
+        q.update_archetypes(&world);
+        world.entity_mut(a).remove::<Position>();
+        world.entity_mut(mids[3]).insert(Position(1.0));
+        let expected = pair_sources(&world, &mut q);
+        assert_eq!(expected.len(), 1);
+        let found = Mutex::new(Vec::new());
+        q.par_iter(&world).for_each(|(e, p)| {
+            found.lock().unwrap().push((e, p.source()));
+        });
+        assert_eq!(sorted(found.into_inner().unwrap()), expected);
+    }
+
+    #[derive(Resource, Default)]
+    struct Sources(Vec<Vec<(Entity, Entity)>>);
+
+    fn record_sources(q: Query<(Entity, Up<&Position, Pair<Under>>)>, mut seen: ResMut<Sources>) {
+        seen.0
+            .push(sorted(q.iter().map(|(e, p)| (e, p.source())).collect()));
+    }
+
+    #[test]
+    fn a_system_sees_the_change() {
+        let (mut world, [a, b, c]) = pair_hierarchy();
+        world.init_resource::<Sources>();
+        let mut system = IntoSystem::into_system(record_sources);
+        system.initialize(&mut world);
+        system.run((), &mut world).unwrap();
+        world.entity_mut(a).remove::<Position>();
+        system.run((), &mut world).unwrap();
+        world.entity_mut(b).insert(Position(2.0));
+        system.run((), &mut world).unwrap();
+        assert_eq!(
+            world.resource::<Sources>().0,
+            vec![sorted(vec![(b, a), (c, a)]), vec![], vec![(c, b)]]
+        );
+    }
+
+    #[test]
+    fn pair_cache_after_clear_entities() {
+        #[derive(Component)]
+        struct Target;
+
+        let mut world = World::new();
+        traversable::<Under>(&mut world, true);
+        // A component entity as the target: its pairs survive `clear_entities`, and so do the
+        // archetypes that hold them.
+        let target = world.register_component::<Target>().entity();
+        world.entity_mut(target).insert(Position(1.0));
+        let x = world.spawn_empty().insert_pair(target, Under).id();
+        let mut q = world.query::<PairUp>();
+        assert_eq!(pair_sources(&world, &mut q), vec![(x, target)]);
+
+        world.clear_entities();
+        // The target is respawned without `Position`, and nothing notes the change.
+        let y = world.spawn_empty().insert_pair(target, Under).id();
+        assert_eq!(pair_sources(&world, &mut q), vec![]);
+        assert!(!q.matched_tables().any(|t| t == table_of(&world, y)));
+        world.entity_mut(target).insert(Position(2.0));
+        assert_eq!(pair_sources(&world, &mut q), vec![(y, target)]);
+    }
+
+    #[test]
+    fn despawning_a_target_rebuilds_only_its_relationship() {
+        let (mut world, [a, b, c]) = pair_hierarchy();
+        traversable::<Near>(&mut world, true);
+        let near_target = world.spawn(Position(3.0)).id();
+        let holder = world.spawn_empty().insert_pair(near_target, Near).id();
+        let mut under = world.query::<PairUp>();
+        let mut near = world.query::<(Entity, Up<&Position, Pair<Near>>)>();
+        under.update_archetypes(&world);
+        near.update_archetypes(&world);
+        let under_rebuilds = rebuilds(&under);
+        let near_rebuilds = near.fetch_state.1.relationship().rebuilds;
+
+        world.despawn(near_target);
+        assert_eq!(
+            pair_sources(&world, &mut under),
+            sorted(vec![(b, a), (c, a)])
+        );
+        assert_eq!(near.iter(&world).count(), 0);
+        assert!(world.get_entity(holder).is_ok());
+        assert_eq!(rebuilds(&under), under_rebuilds);
+        assert_eq!(
+            near.fetch_state.1.relationship().rebuilds,
+            near_rebuilds + 1
+        );
+    }
+
+    #[test]
+    fn freeing_an_unrelated_archetype_keeps_the_cache() {
+        #[derive(Component)]
+        struct Likes;
+
+        let (mut world, [a, b, c]) = pair_hierarchy();
+        let mut q = world.query::<PairUp>();
+        q.update_archetypes(&world);
+        let (rebuilt, rematched) = (rebuilds(&q), rematches(&q));
+        let t = world.spawn_empty().id();
+        world.spawn_empty().insert_pair(t, Likes);
+        world.despawn(t);
+        assert_eq!(pair_sources(&world, &mut q), sorted(vec![(b, a), (c, a)]));
+        assert_eq!((rebuilds(&q), rematches(&q)), (rebuilt, rematched));
+    }
+
+    #[test]
+    fn a_reused_table_slot_is_resolved_again() {
+        #[derive(Component)]
+        struct Likes;
+
+        // With an update between the free and the reuse, and without.
+        for update_between in [true, false] {
+            let (mut world, [a, b, c]) = pair_hierarchy();
+            let orphan = world.spawn_empty().id();
+            // `d` is alone in its table, which has no source.
+            let t = world.spawn_empty().id();
+            let d = world.spawn(Other(0)).insert_pair(orphan, Under).id();
+            world.entity_mut(d).insert_pair(t, Likes);
+            world.spawn(Hidden);
+            let mut q = world.query::<PairUp>();
+            assert_eq!(pair_sources(&world, &mut q), sorted(vec![(b, a), (c, a)]));
+            let d_table = table_of(&world, d);
+            let rebuilt = rebuilds(&q);
+
+            // Despawning `t` moves `d` out and frees its table, whose slot the next new table
+            // takes.
+            world.despawn(t);
+            if update_between {
+                q.update_archetypes(&world);
+            }
+            let e = world.spawn(Hidden).insert_pair(a, Under).id();
+            assert_eq!(table_of(&world, e), d_table);
+            assert_eq!(
+                pair_sources(&world, &mut q),
+                sorted(vec![(b, a), (c, a), (e, a)])
+            );
+            assert!(q.matched_tables().any(|t| t == d_table));
+            assert_eq!(rebuilds(&q), rebuilt);
+        }
+    }
+
+    #[test]
+    fn only_watched_ids_are_counted() {
+        let (mut world, [a, ..]) = pair_hierarchy();
+        let position = world.register_component::<Position>();
+        let hidden = world.register_component::<Hidden>();
+        let id = |world: &World, id| world.archetypes().traversal_generations().id(id);
+        let (position_before, hidden_before) = (id(&world, position), id(&world, hidden));
+        // No traversal term watches anything yet.
+        world.entity_mut(a).remove::<Position>().insert(Hidden);
+        assert_eq!(id(&world, position), position_before);
+        assert_eq!(id(&world, hidden), hidden_before);
+
+        let mut q = world.query::<PairUp>();
+        q.update_archetypes(&world);
+        world.entity_mut(a).insert(Position(1.0)).remove::<Hidden>();
+        assert_ne!(id(&world, position), position_before);
+        assert_eq!(id(&world, hidden), hidden_before);
+    }
+
+    #[test]
+    fn a_state_made_without_the_world_sees_changes() {
+        let (mut world, [a, b, c]) = pair_hierarchy();
+        let mut q = QueryState::<PairUp>::try_new(&world).unwrap();
+        assert_eq!(pair_sources(&world, &mut q), sorted(vec![(b, a), (c, a)]));
+        world.entity_mut(b).insert(Position(2.0));
+        assert_eq!(pair_sources(&world, &mut q), sorted(vec![(b, a), (c, b)]));
+        // Any change to a target rebuilds it.
+        let rebuilt = rebuilds(&q);
+        world.entity_mut(a).insert(Hidden);
+        q.update_archetypes(&world);
+        assert_eq!(rebuilds(&q), rebuilt + 1);
+    }
+
+    /// The scenario from the STEP 11 plan.
+    #[test]
+    fn revalidation_scenario() {
+        let mut world = World::new();
+        traversable::<Under>(&mut world, true);
+        traversable::<Near>(&mut world, true);
+        let under = world.register_component::<Under>();
+        world.entity_mut(under.entity()).insert(Exclusive);
+        let a = world.spawn(Position(1.0)).id();
+        let b = world.spawn_empty().insert_pair(a, Under).id();
+        let c = world.spawn(Position(0.0)).insert_pair(b, Under).id();
+        let orphan = world.spawn_empty().id();
+        let d = world.spawn(Position(0.0)).insert_pair(orphan, Under).id();
+
+        let mut q = world.query::<PairUp>();
+        q.update_archetypes(&world);
+        let d_archetype = world.entity(d).archetype().id();
+        assert!(!q.matched_archetypes().any(|id| id == d_archetype));
+        assert!(matches!(
+            q.get(&world, d),
+            Err(QueryEntityError::QueryDoesNotMatch(..))
+        ));
+
+        world.entity_mut(a).remove::<Position>();
+        assert_eq!(q.iter(&world).count(), 0);
+
+        world.entity_mut(a).insert(Position(1.0));
+        world.entity_mut(b).insert(Position(2.0));
+        assert_eq!(pair_sources(&world, &mut q), sorted(vec![(b, a), (c, b)]));
+
+        world
+            .entity_mut(b)
+            .remove::<Position>()
+            .insert_pair(orphan, Under);
+        assert!(q.iter(&world).all(|(e, _)| e != c));
+
+        let x = world.spawn_empty().id();
+        world.spawn_empty().insert_pair(x, Near);
+        q.update_archetypes(&world);
+        let (rebuilt, rematched) = (rebuilds(&q), rematches(&q));
+        world.despawn(x);
+        q.update_archetypes(&world);
+        assert_eq!((rebuilds(&q), rematches(&q)), (rebuilt, rematched));
     }
 
     // 10e: `SelfUp`.

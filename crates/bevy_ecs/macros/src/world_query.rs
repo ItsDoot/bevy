@@ -206,6 +206,16 @@ pub(crate) fn world_query_impl(
                 false #(|| <#field_types>::storage_matches_nothing(&_fetch.#field_aliases))*
             }
 
+            #[inline]
+            fn matches_storage(_state: &Self::State, _archetype: &#path::archetype::Archetype) -> bool {
+                true #(&& <#field_types>::matches_storage(&_state.#field_aliases, _archetype))*
+            }
+
+            #[inline]
+            fn rematch_generation(_state: &Self::State) -> u32 {
+                0u32 #(.wrapping_add(<#field_types>::rematch_generation(&_state.#field_aliases)))*
+            }
+
             /// SAFETY: we call `set_match` for each member, after `set_archetype` was called for each
             #[inline]
             unsafe fn set_match<'__w>(

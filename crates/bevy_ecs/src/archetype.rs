@@ -50,7 +50,7 @@ use crate::{
     storage::{SparseArray, TableId, TableRow, Tables},
 };
 use alloc::{boxed::Box, vec::Vec};
-use bevy_platform::collections::{hash_map::Entry, HashMap};
+use bevy_platform::collections::{hash_map::Entry, HashMap, HashSet};
 use core::{
     hash::Hash,
     ops::{Index, IndexMut},
@@ -1205,9 +1205,14 @@ pub struct Archetypes {
 #[derive(Debug, Default)]
 pub struct TraversalGenerations {
     any: u32,
-    despawns: u32,
     /// Ids that a target gained or lost, with the wildcards of such pairs, and [`WILDCARD`].
+    /// Only ids in `watched` are counted.
     ids: HashMap<ComponentId, u32>,
+    /// The ids whose counters a traversal term compares. Ids are never removed.
+    watched: HashSet<ComponentId>,
+    /// The number of times [`World::clear_entities`](crate::world::World::clear_entities)
+    /// ran, which every counter includes.
+    clears: u32,
 }
 
 impl TraversalGenerations {
@@ -1217,18 +1222,33 @@ impl TraversalGenerations {
         self.any
     }
 
-    /// Changes when a target is despawned.
-    #[inline]
-    pub fn despawns(&self) -> u32 {
-        self.despawns
-    }
-
     /// Changes when a target that changes archetype gains or loses `id`. For a wildcard `(R, *)`,
     /// `(*, T)` or `(*, *)`, when it gains or loses a pair that the wildcard matches. For
-    /// [`WILDCARD`], when any target changes archetype.
+    /// [`WILDCARD`], when any target changes archetype. For `(R, *)` of a traversable `R`, also
+    /// when a target of a pair of `R` is despawned. Every id's counter changes when
+    /// [`World::clear_entities`](crate::world::World::clear_entities) runs.
+    ///
+    /// Only the ids that a traversal term watches are counted: the counter of another id
+    /// changes only with `clear_entities`.
     #[inline]
     pub fn id(&self, id: ComponentId) -> u32 {
-        self.ids.get(&id).copied().unwrap_or(0)
+        self.ids
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(self.clears)
+    }
+
+    /// Counts the changes to `id` from now on, for a traversal term that compares its counter.
+    pub(crate) fn watch(&mut self, id: ComponentId) {
+        self.watched.insert(id);
+    }
+
+    /// Records that every entity was despawned and the component entities respawned without
+    /// their changes being noted: every counter changes.
+    pub(crate) fn note_clear(&mut self) {
+        self.any = self.any.wrapping_add(1);
+        self.clears = self.clears.wrapping_add(1);
     }
 
     /// Records that `entity` moved from the archetype `old` to `new`, if it may be a target.
@@ -1248,6 +1268,9 @@ impl TraversalGenerations {
     #[cold]
     fn record_move(&mut self, components: &Components, old: &Archetype, new: &Archetype) {
         self.any = self.any.wrapping_add(1);
+        if self.watched.is_empty() {
+            return;
+        }
         self.bump(WILDCARD);
         for (from, to) in [(old, new), (new, old)] {
             for &id in from.components() {
@@ -1274,16 +1297,35 @@ impl TraversalGenerations {
         }
     }
 
-    /// Records that `entity` is despawned, if it may be a target.
+    /// Records that `entity` is despawned, if it may be a target: bumps `(R, *)` for each
+    /// traversable relationship `R` with a pair that targets it. Call it before the pairs that
+    /// target `entity` are unregistered.
     #[inline]
     pub(crate) fn note_despawn(&mut self, components: &Components, entity: Entity) {
         if components.is_traversable_target(entity) {
-            self.any = self.any.wrapping_add(1);
-            self.despawns = self.despawns.wrapping_add(1);
+            self.record_despawn(components, entity);
+        }
+    }
+
+    #[cold]
+    fn record_despawn(&mut self, components: &Components, entity: Entity) {
+        self.any = self.any.wrapping_add(1);
+        for &pair in components.pairs_of_target(entity) {
+            let Some((relationship, _)) = components.pair_parts(pair) else {
+                continue;
+            };
+            if components.is_traversable(relationship)
+                && let Some(wildcard) = components.relationship_wildcard(relationship)
+            {
+                self.bump(wildcard);
+            }
         }
     }
 
     fn bump(&mut self, id: ComponentId) {
+        if !self.watched.contains(&id) {
+            return;
+        }
         let generation = self.ids.entry(id).or_default();
         *generation = generation.wrapping_add(1);
     }
@@ -1370,8 +1412,13 @@ impl Archetypes {
     ///
     /// Traversal terms such as [`Up<D, Pair<R>>`](crate::query::Up) cache, per table, the
     /// ancestor they read from. Each ancestor is such a target, so the cache is valid while no
-    /// archetype is freed (see [`Self::last_removal`]), no target is despawned, and no target
-    /// gains or loses a component the cached results depend on.
+    /// target of a pair of the relationship is despawned, and no target gains or loses a
+    /// component the cached results depend on. Freed tables (see [`Self::last_removal`]) only
+    /// invalidate their own slots.
+    ///
+    /// Only the ids that such terms watch are counted per id. A term watches its ids when its
+    /// state is created with the world; one created without it compares
+    /// [`TraversalGenerations::any`] instead.
     #[inline]
     pub fn traversal_generations(&self) -> &TraversalGenerations {
         &self.traversal

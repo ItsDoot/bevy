@@ -6,7 +6,16 @@ use bevy_ecs::{
 use core::hint::black_box;
 use criterion::{criterion_group, Criterion};
 
-criterion_group!(benches, up_child_of, up_pair, up_pair_rebuild, up_pair_skip);
+criterion_group!(
+    benches,
+    up_child_of,
+    up_pair,
+    up_pair_rebuild,
+    up_pair_skip,
+    up_pair_rematch,
+    up_pair_churn,
+    traversal_writer
+);
 
 #[derive(Component, Clone, Copy)]
 struct Position(f32);
@@ -17,6 +26,14 @@ struct Under;
 
 #[derive(Component)]
 struct Marker;
+
+/// A traversable pair relationship that `Up<_, Pair<Under>>` does not follow.
+#[derive(Component)]
+struct Near;
+
+/// A pair relationship that is not traversable.
+#[derive(Component)]
+struct Likes;
 
 const LEAVES: usize = 10_000;
 const LEAVES_PER_PARENT: usize = 100;
@@ -241,6 +258,164 @@ fn up_pair_skip(c: &mut Criterion) {
             black_box(sum);
         });
     });
+
+    group.finish();
+}
+
+/// 10,000 entities in 1,000 tables under one root, iterated after `Position` is toggled on the
+/// root, which changes the source of every table: half the time all of them have one, and half
+/// the time none.
+fn up_pair_rematch(c: &mut Criterion) {
+    let mut group = c.benchmark_group("up_pair_rematch");
+    group.warm_up_time(core::time::Duration::from_millis(500));
+    group.measurement_time(core::time::Duration::from_secs(4));
+
+    let mut world = World::new();
+    let under = world.register_component::<Under>();
+    world
+        .entity_mut(under.entity())
+        .insert((PairIsTag, Traversable));
+    let root = world.spawn(Position(1.0)).id();
+    for _ in 0..1_000 {
+        let parent = world.spawn_empty().insert_pair(root, Under).id();
+        for i in 0..10 {
+            world.spawn(Position(i as f32)).insert_pair(parent, Under);
+        }
+    }
+    let mut up = world.query::<(&Position, Up<&Position, Pair<Under>>)>();
+    assert_eq!(up.iter(&world).count(), 10_000);
+
+    let mut has_position = true;
+    group.bench_function("toggle_root_position", |bencher| {
+        bencher.iter(|| {
+            if has_position {
+                world.entity_mut(root).remove::<Position>();
+            } else {
+                world.entity_mut(root).insert(Position(1.0));
+            }
+            has_position = !has_position;
+            let mut sum = 0.0;
+            for (position, parent) in up.iter(&world) {
+                sum += position.0 * parent.0;
+            }
+            black_box(sum);
+        });
+    });
+
+    group.finish();
+}
+
+/// 10,000 entities in 1,000 tables under one root, iterated after a target of another pair
+/// relationship is spawned, paired and despawned, which frees an archetype: for a relationship
+/// that is not traversable, and for a traversable one that the query does not follow.
+fn up_pair_churn(c: &mut Criterion) {
+    let mut group = c.benchmark_group("up_pair_churn");
+    group.warm_up_time(core::time::Duration::from_millis(500));
+    group.measurement_time(core::time::Duration::from_secs(4));
+
+    let mut world = World::new();
+    for id in [
+        world.register_component::<Under>(),
+        world.register_component::<Near>(),
+    ] {
+        world
+            .entity_mut(id.entity())
+            .insert((PairIsTag, Traversable));
+    }
+    let root = world.spawn(Position(1.0)).id();
+    for _ in 0..1_000 {
+        let parent = world.spawn_empty().insert_pair(root, Under).id();
+        for i in 0..10 {
+            world.spawn(Position(i as f32)).insert_pair(parent, Under);
+        }
+    }
+    let mut up = world.query::<(&Position, Up<&Position, Pair<Under>>)>();
+    assert_eq!(up.iter(&world).count(), 10_000);
+    let holder = world.spawn(Marker).id();
+
+    fn churn<R: Component>(
+        world: &mut World,
+        holder: Entity,
+        relationship: R,
+        up: &mut QueryState<(&'static Position, Up<&'static Position, Pair<Under>>)>,
+    ) {
+        let target = world.spawn_empty().id();
+        world.entity_mut(holder).insert_pair(target, relationship);
+        world.despawn(target);
+        let mut sum = 0.0;
+        for (position, parent) in up.iter(world) {
+            sum += position.0 * parent.0;
+        }
+        black_box(sum);
+    }
+
+    group.bench_function("not_traversable", |bencher| {
+        bencher.iter(|| churn(&mut world, holder, Likes, &mut up));
+    });
+    group.bench_function("other_traversable", |bencher| {
+        bencher.iter(|| churn(&mut world, holder, Near, &mut up));
+    });
+
+    group.finish();
+}
+
+macro_rules! filler {
+    ($($name:ident),*) => {
+        $(
+            #[derive(Component, Default)]
+            struct $name(#[expect(dead_code, reason = "only the layout matters")] u32);
+        )*
+    };
+}
+
+filler!(F0, F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12, F13, F14, F15, F16, F17, F18, F19);
+
+/// Twenty components, nested because tuples implement `Default` up to twelve elements.
+type Filler = (
+    (F0, F1, F2, F3, F4, F5, F6, F7, F8, F9),
+    (F10, F11, F12, F13, F14, F15, F16, F17, F18, F19),
+);
+
+/// The cost of recording the structural changes of traversable targets: `Marker` is inserted on
+/// or removed from 1,000 targets, each with 20 components, with no traversal query, and with one
+/// that depends on two ids.
+fn traversal_writer(c: &mut Criterion) {
+    let mut group = c.benchmark_group("traversal_writer");
+    group.warm_up_time(core::time::Duration::from_millis(500));
+    group.measurement_time(core::time::Duration::from_secs(4));
+
+    for with_query in [false, true] {
+        let mut world = World::new();
+        let under = world.register_component::<Under>();
+        world
+            .entity_mut(under.entity())
+            .insert((PairIsTag, Traversable));
+        let targets: Vec<Entity> = (0..1_000)
+            .map(|_| {
+                let target = world.spawn(Filler::default()).id();
+                world.spawn_empty().insert_pair(target, Under);
+                target
+            })
+            .collect();
+        let mut up = with_query.then(|| world.query::<Up<&Position, Pair<Under>>>());
+        let mut marked = false;
+        let name = if with_query { "one_query" } else { "no_query" };
+        group.bench_function(name, |bencher| {
+            bencher.iter(|| {
+                for &target in &targets {
+                    if marked {
+                        world.entity_mut(target).remove::<Marker>();
+                    } else {
+                        world.entity_mut(target).insert(Marker);
+                    }
+                }
+                marked = !marked;
+                if let Some(up) = &mut up {
+                    black_box(up.iter(&world).count());
+                }
+            });
+        });
+    }
 
     group.finish();
 }

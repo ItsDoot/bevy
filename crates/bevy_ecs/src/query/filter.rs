@@ -563,6 +563,12 @@ macro_rules! impl_or_query_filter {
                 $($filter::update_archetypes($filter, _world);)*
             }
 
+            #[inline]
+            fn rematch_generation(state: &Self::State) -> u32 {
+                let ($($filter,)*) = state;
+                0u32 $(.wrapping_add($filter::rematch_generation($filter)))*
+            }
+
             fn init_match_terms(state: &mut Self::State, terms: &mut Vec<MatchTerm>) {
                 let ($($filter,)*) = state;
                 let start = terms.len();
