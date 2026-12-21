@@ -8,7 +8,7 @@ use crate::{
         ComponentTickCells, ComponentTicks, ComponentTicksMut, ComponentTicksRef, MaybeLocation,
         MutUntyped, Tick,
     },
-    component::{ComponentId, Components, Mutable, StorageType},
+    component::{ComponentId, Components, Mutable, PairPart, PairType, StorageType},
     entity::{
         ContainsEntity, Entities, Entity, EntityAllocator, EntityLocation, EntityNotSpawnedError,
     },
@@ -1174,6 +1174,9 @@ impl<'w> UnsafeEntityCell<'w> {
     /// Gets the value of the pair `(R, target)` on the current entity.
     /// Returns `None` if the entity does not have the pair.
     ///
+    /// A zero-sized `R` is returned whatever the pair stores (see
+    /// [`PairType`]).
+    ///
     /// # Safety
     /// It is the caller's responsibility to ensure that
     /// - the [`UnsafeEntityCell`] has permission to access the pair
@@ -1181,14 +1184,40 @@ impl<'w> UnsafeEntityCell<'w> {
     #[inline]
     pub unsafe fn get_pair<R: Component>(self, target: Entity) -> Option<&'w R> {
         let pair = self.pair_id::<R>(target)?;
+        // SAFETY: the caller ensures access to the pair.
+        unsafe { self.pair_as_first::<R>(pair) }
+    }
+
+    /// Reads the pair `pair` of the relationship `R` as a value of `R`, or returns `None` if the
+    /// entity does not have it.
+    ///
+    /// # Safety
+    /// - `pair` must be a pair of `R`.
+    /// - the [`UnsafeEntityCell`] must have permission to access the pair, and no mutable
+    ///   reference to it may exist at the same time.
+    #[inline]
+    unsafe fn pair_as_first<R: Component>(self, pair: ComponentId) -> Option<&'w R> {
+        if size_of::<R>() == 0 {
+            // The pair may store values of its target, whose column is not aligned for `R`.
+            // SAFETY: a dangling, aligned pointer is a valid reference to a zero-sized value.
+            return self
+                .contains_id(pair)
+                .then(|| unsafe { NonNull::<R>::dangling().as_ref() });
+        }
+        let components = self.world.components();
+        debug_assert_eq!(components.pair_type(pair), Some(PairType::Relationship));
         // SAFETY:
         // - the caller ensures access to the pair.
-        // - pairs of `R` store values of `R`.
+        // - a pair of a relationship that has a size stores values of the relationship.
         unsafe { Some(self.get_by_id(pair)?.deref::<R>()) }
     }
 
     /// Gets mutable access to the value of the pair `(R, target)` on the current entity.
-    /// Returns `None` if the entity does not have the pair.
+    /// Returns `None` if the entity does not have the pair, or if the pair is immutable.
+    ///
+    /// A zero-sized `R` is returned whatever the pair stores (see
+    /// [`PairType`]). Changing it marks the pair changed, even when
+    /// the pair stores values of its target.
     ///
     /// # Safety
     /// It is the caller's responsibility to ensure that
@@ -1200,13 +1229,90 @@ impl<'w> UnsafeEntityCell<'w> {
         target: Entity,
     ) -> Option<Mut<'w, R>> {
         let pair = self.pair_id::<R>(target)?;
+        // SAFETY: the caller ensures access to the pair.
+        let untyped = unsafe { self.get_mut_by_id(pair).ok()? };
+        if size_of::<R>() == 0 {
+            return Some(Mut {
+                // The pair may store values of its target, whose column is not aligned for `R`.
+                // SAFETY: a dangling, aligned pointer is a valid reference to a zero-sized value.
+                value: unsafe { NonNull::<R>::dangling().as_mut() },
+                ticks: untyped.ticks,
+            });
+        }
+        debug_assert_eq!(
+            self.world.components().pair_type(pair),
+            Some(PairType::Relationship)
+        );
+        // SAFETY: a pair of a relationship that has a size stores values of the relationship.
+        unsafe { Some(untyped.with_type::<R>()) }
+    }
+
+    /// Returns the id of the pair `(R, T)` whose target is `T`'s component entity, if `R`, `T`
+    /// and the pair are registered.
+    ///
+    /// # Panics
+    ///
+    /// If the pair does not store values of `T`.
+    #[inline]
+    #[track_caller]
+    fn typed_pair_id<R: Component, T: Component>(self) -> Option<ComponentId> {
+        let components = self.world.components();
+        let target = components.valid_component_id::<T>()?.entity();
+        let pair = self.pair_id::<R>(target)?;
+        components.assert_pair_stores(pair, PairPart::Second);
+        Some(pair)
+    }
+
+    /// Gets the value of the pair `(R, T)` whose target is `T`'s component entity.
+    /// Returns `None` if the entity does not have the pair.
+    ///
+    /// # Panics
+    ///
+    /// If the pair is registered and does not store values of `T` (see
+    /// [`PairType`]).
+    ///
+    /// # Safety
+    /// It is the caller's responsibility to ensure that
+    /// - the [`UnsafeEntityCell`] has permission to access the pair
+    /// - no other mutable references to the pair exist at the same time
+    #[inline]
+    #[track_caller]
+    pub unsafe fn get_pair_second<R: Component, T: Component>(self) -> Option<&'w T> {
+        let pair = self.typed_pair_id::<R, T>()?;
         // SAFETY:
         // - the caller ensures access to the pair.
-        // - pairs of `R` store values of `R`.
-        unsafe { Some(self.get_mut_by_id(pair).ok()?.with_type::<R>()) }
+        // - the pair stores values of `T`, as checked above.
+        unsafe { Some(self.get_by_id(pair)?.deref::<T>()) }
+    }
+
+    /// Gets mutable access to the value of the pair `(R, T)` whose target is `T`'s component
+    /// entity. Returns `None` if the entity does not have the pair.
+    ///
+    /// # Panics
+    ///
+    /// If the pair is registered and does not store values of `T` (see
+    /// [`PairType`]).
+    ///
+    /// # Safety
+    /// It is the caller's responsibility to ensure that
+    /// - the [`UnsafeEntityCell`] has permission to access the pair mutably
+    /// - no other references to the pair exist at the same time
+    #[inline]
+    #[track_caller]
+    pub unsafe fn get_pair_second_mut<R: Component, T: Component<Mutability = Mutable>>(
+        self,
+    ) -> Option<Mut<'w, T>> {
+        let pair = self.typed_pair_id::<R, T>()?;
+        // SAFETY:
+        // - the caller ensures access to the pair.
+        // - the pair stores values of `T`, as checked above.
+        unsafe { Some(self.get_mut_by_id(pair).ok()?.with_type::<T>()) }
     }
 
     /// Iterates over the targets and values of the current entity's pairs of `R`.
+    ///
+    /// A zero-sized `R` is yielded for every pair of `R`, whatever the pair stores (see
+    /// [`PairType`]).
     ///
     /// # Safety
     /// It is the caller's responsibility to ensure that
@@ -1224,8 +1330,8 @@ impl<'w> UnsafeEntityCell<'w> {
             let (_, target) = components.pair_parts(pair)?;
             // SAFETY:
             // - the caller ensures access to every pair of `R`.
-            // - pairs of `R` store values of `R`.
-            let value = unsafe { self.get_by_id(pair)?.deref::<R>() };
+            // - `pair` is a pair of `R`.
+            let value = unsafe { self.pair_as_first::<R>(pair)? };
             Some((target, value))
         })
     }

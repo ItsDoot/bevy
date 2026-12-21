@@ -138,6 +138,20 @@ impl<'w> EntityRef<'w> {
         unsafe { self.cell.get_pair::<R>(target) }
     }
 
+    /// Gets the value of the pair `(R, T)` whose target is `T`'s component entity.
+    /// Returns `None` if the entity does not have the pair.
+    ///
+    /// # Panics
+    ///
+    /// If the pair is registered and does not store values of `T` (see
+    /// [`PairType`](crate::component::PairType)).
+    #[inline]
+    #[track_caller]
+    pub fn get_pair_second<R: Component, T: Component>(&self) -> Option<&'w T> {
+        // SAFETY: We have read-only access to all components of this entity.
+        unsafe { self.cell.get_pair_second::<R, T>() }
+    }
+
     /// Iterates over the targets and values of the current entity's pairs of `R`.
     pub fn pairs<R: Component>(&self) -> impl Iterator<Item = (Entity, &'w R)> + use<'w, R> {
         // SAFETY: We have read-only access to all components of this entity.

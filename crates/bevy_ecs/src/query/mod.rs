@@ -26,7 +26,8 @@ pub use fetch::*;
 pub use filter::*;
 pub use iter::*;
 pub use pair::{
-    Pair, Pairs, PairsFetch, PairsIter, PairsIterMut, PairsState, WithPair, WithoutPair,
+    Pair, PairFirst, PairSecond, PairTermState, PairValueData, Pairs, PairsFetch, PairsIter,
+    PairsIterMut, PairsState, WithPair, WithoutPair,
 };
 pub use par_iter::*;
 pub use state::*;

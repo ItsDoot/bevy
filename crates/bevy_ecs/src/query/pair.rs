@@ -4,12 +4,14 @@
 //! pair of `R` is recorded as access to `(R, *)`, so two systems that write different pairs of
 //! the same relationship do not run in parallel.
 
-use core::{iter::FusedIterator, marker::PhantomData, slice};
+use core::{iter::FusedIterator, marker::PhantomData, ptr::NonNull, slice};
 
 use crate::{
     archetype::{Archetype, ArchetypeId, ArchetypePair},
     change_detection::{ComponentTickCells, ComponentTicksMut, ComponentTicksRef, Tick},
-    component::{Component, ComponentId, Components, Mutable, StorageType, WILDCARD},
+    component::{
+        Component, ComponentId, Components, Mutable, PairPart, PairType, StorageType, WILDCARD,
+    },
     entity::Entity,
     query::{
         access_iter::{EcsAccessLevel, EcsAccessType},
@@ -27,6 +29,10 @@ use bevy_utils::prelude::DebugName;
 /// `Pairs<&R>` yields a [`PairsIter`] of `(target, Ref<R>)`, and `Pairs<&mut R>` a
 /// [`PairsIterMut`] of `(target, Mut<R>)`. The query matches entities with at least one pair
 /// of `R`.
+///
+/// A zero-sized `R` is yielded for every pair of `R`, whatever the pair stores (see
+/// [`PairType`]), with the pair's change ticks. Use [`PairSecond`] to read the values of pairs
+/// that store their target's component.
 ///
 /// Access is recorded on the wildcard `(R, *)`, so `Pairs<&mut R>` conflicts with any other
 /// access to a pair of `R`.
@@ -93,6 +99,7 @@ pub struct PairsFetch<'w> {
     /// The table of the current archetype.
     table: Option<&'w Table>,
     sparse_sets: &'w SparseSets,
+    components: &'w Components,
     last_run: Tick,
     this_run: Tick,
 }
@@ -186,6 +193,7 @@ macro_rules! pairs_world_query {
                 // SAFETY: the query only reads the pairs it has access to, and the storage
                 // layout is not changed while the fetch lives.
                 sparse_sets: unsafe { &world.storages().sparse_sets },
+                components: world.components(),
                 last_run,
                 this_run,
             }
@@ -205,6 +213,13 @@ macro_rules! pairs_world_query {
         ) {
             fetch.pairs = archetype.wildcard_pair_records(state.wildcard);
             fetch.table = Some(table);
+            debug_assert!(
+                size_of::<R>() == 0
+                    || fetch.pairs.iter().all(|pair| {
+                        fetch.components.pair_type(pair.id) == Some(PairType::Relationship)
+                    }),
+                "every pair of a relationship that has a size stores the relationship"
+            );
         }
 
         #[inline]
@@ -408,10 +423,16 @@ impl<'w, R: Component> Iterator for PairsIter<'w, R> {
         // - the pair is one of the entity's archetype, whose table is `storage.table`.
         // - the query has read access to every pair of `R` on this entity.
         let (value, cells) = unsafe { self.storage.get(pair) };
-        // SAFETY: pairs of `R` store values of `R`, and the access is as above.
+        // SAFETY: the pairs of a relationship that has a size store values of it, the pairs of
+        // a zero-sized relationship may store anything, and the access is as above.
         let value = unsafe {
             Ref {
-                value: value.deref::<R>(),
+                value: if size_of::<R>() == 0 {
+                    // The pair's column may be aligned for its target's component, not for `R`.
+                    NonNull::<R>::dangling().as_ref()
+                } else {
+                    value.deref::<R>()
+                },
                 ticks: ComponentTicksRef::from_tick_cells(
                     cells,
                     self.storage.last_run,
@@ -450,10 +471,16 @@ impl<'w, R: Component<Mutability = Mutable>> Iterator for PairsIterMut<'w, R> {
         // - the query has write access to every pair of `R` on this entity, and each pair is
         //   yielded once.
         let (value, cells) = unsafe { self.storage.get(pair) };
-        // SAFETY: pairs of `R` store values of `R`, and the access is as above.
+        // SAFETY: the pairs of a relationship that has a size store values of it, the pairs of
+        // a zero-sized relationship may store anything, and the access is as above.
         let value = unsafe {
             Mut {
-                value: value.assert_unique().deref_mut::<R>(),
+                value: if size_of::<R>() == 0 {
+                    // The pair's column may be aligned for its target's component, not for `R`.
+                    NonNull::<R>::dangling().as_mut()
+                } else {
+                    value.assert_unique().deref_mut::<R>()
+                },
                 ticks: ComponentTicksMut::from_tick_cells(
                     cells,
                     self.storage.last_run,
@@ -504,8 +531,11 @@ macro_rules! pair_filter {
             ) {
             }
 
-            // Archetypes that share a table have the same table pairs.
-            const IS_DENSE: bool = matches!(R::STORAGE_TYPE, StorageType::Table);
+            // Archetypes that share a table have the same table pairs. The pairs of a
+            // relationship that has a size all use its storage type, but those of a zero-sized
+            // relationship may store their target's component, in a sparse set.
+            const IS_DENSE: bool =
+                size_of::<R>() > 0 && matches!(R::STORAGE_TYPE, StorageType::Table);
 
             #[inline]
             unsafe fn set_archetype<'w, 's>(
@@ -716,6 +746,362 @@ impl<R: Component> ReleaseStateQueryData for Has<Pair<R>> {
 }
 
 impl<R: Component> ArchetypeQueryData for Has<Pair<R>> {}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// `&V` or `&mut V`: the query data of one pair in [`PairFirst`] and [`PairSecond`], which
+/// fetches the pair's values as `V`.
+pub trait PairValueData: QueryData<State = ComponentId> + sealed::Sealed {
+    /// The type of the pair's values.
+    type Value: Component;
+    /// The read-only form, `&V`.
+    type ReadOnlyData: PairValueData<Value = Self::Value, ReadOnlyData = Self::ReadOnlyData>
+        + ReadOnlyQueryData;
+    /// Whether the data writes the pair.
+    const IS_WRITE: bool;
+}
+
+impl<V: Component> sealed::Sealed for &V {}
+
+impl<V: Component> PairValueData for &V {
+    type Value = V;
+    type ReadOnlyData = Self;
+    const IS_WRITE: bool = false;
+}
+
+impl<V: Component<Mutability = Mutable>> sealed::Sealed for &mut V {}
+
+impl<'a, V: Component<Mutability = Mutable>> PairValueData for &'a mut V {
+    type Value = V;
+    type ReadOnlyData = &'a V;
+    const IS_WRITE: bool = true;
+}
+
+/// Query data that fetches the pair `(R, T)` of a relationship `R` that stores its own values,
+/// where `T` is the target's component type. `D` is `&R` or `&mut R`.
+///
+/// The pair must store values of `R`, or be a tag (see [`PairType`]); creating the query
+/// panics otherwise. Use [`PairSecond`] for pairs that store values of `T`.
+///
+/// Access is recorded on the wildcard `(R, *)`, as for [`Pairs`]: two `PairFirst<&mut R, _>` in
+/// one query conflict, even with different targets.
+///
+/// ```
+/// # use bevy_ecs::{prelude::*, query::PairFirst};
+/// #[derive(Component)]
+/// struct Position(f32, f32);
+///
+/// #[derive(Component)]
+/// struct Begin;
+///
+/// #[derive(Component)]
+/// struct End;
+///
+/// let mut world = World::new();
+/// let begin = world.register_component::<Begin>().entity();
+/// let end = world.register_component::<End>().entity();
+/// world
+///     .spawn_empty()
+///     .insert_pair(begin, Position(0., 0.))
+///     .insert_pair(end, Position(10., 20.));
+///
+/// let mut query = world.query::<(PairFirst<&Position, Begin>, PairFirst<&Position, End>)>();
+/// let (from, to) = query.single(&world).unwrap();
+/// assert_eq!(to.0 - from.0, 10.);
+/// ```
+pub struct PairFirst<D, T>(PhantomData<(D, T)>);
+
+/// Query data that fetches the pair `(R, T)` that stores values of its target's component `T`.
+/// `D` is `&T` or `&mut T`.
+///
+/// The pair must store values of `T`: `R` is zero-sized and has no
+/// [`PairIsTag`](crate::component::PairIsTag), and `T` has a size (see [`PairType`]). Creating
+/// the query panics otherwise. Use [`PairFirst`] for the other pairs.
+///
+/// Access is recorded on the wildcard `(R, *)`, as for [`Pairs`]: two `PairSecond<R, &mut _>`
+/// in one query conflict, even with different targets.
+///
+/// ```
+/// # use bevy_ecs::{prelude::*, query::PairSecond};
+/// #[derive(Component)]
+/// struct Eats;
+///
+/// #[derive(Component)]
+/// struct Apples(u32);
+///
+/// let mut world = World::new();
+/// world.spawn_empty().insert_pair_second::<Eats, Apples>(Apples(3));
+///
+/// let mut query = world.query::<PairSecond<Eats, &mut Apples>>();
+/// for mut apples in query.iter_mut(&mut world) {
+///     apples.0 -= 1;
+/// }
+/// let mut query = world.query::<PairSecond<Eats, &Apples>>();
+/// assert_eq!(query.single(&world).unwrap().0, 2);
+/// ```
+pub struct PairSecond<R, D>(PhantomData<(R, D)>);
+
+/// The state of [`PairFirst`] and [`PairSecond`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PairTermState {
+    /// The pair `(R, T)`.
+    pub pair: ComponentId,
+    /// The wildcard `(R, *)`.
+    pub wildcard: ComponentId,
+}
+
+impl PairTermState {
+    fn init<R: Component, T: Component>(world: &mut World, part: PairPart) -> Self {
+        let pair = world.typed_pair_id::<R, T>();
+        Self::from_pair::<R, T>(world.components(), pair, part)
+    }
+
+    fn get<R: Component, T: Component>(components: &Components, part: PairPart) -> Option<Self> {
+        let relationship = components.component_id::<R>()?;
+        let target = components.component_id::<T>()?.entity();
+        let pair = components.pair_id(relationship, target)?;
+        Some(Self::from_pair::<R, T>(components, pair, part))
+    }
+
+    /// Panics unless the pair `(R, T)` stores values of its `part`.
+    fn from_pair<R: Component, T: Component>(
+        components: &Components,
+        pair: ComponentId,
+        part: PairPart,
+    ) -> Self {
+        let r = DebugName::type_name::<R>();
+        let t = DebugName::type_name::<T>();
+        match (part, components.pair_type(pair).expect("a registered pair")) {
+            (PairPart::First, PairType::Target) => {
+                panic!("the pair ({r}, {t}) stores values of {t}; use `PairSecond<{r}, &{t}>`")
+            }
+            (PairPart::Second, PairType::Relationship) => {
+                panic!("the pair ({r}, {t}) stores values of {r}; use `PairFirst<&{r}, {t}>`")
+            }
+            (PairPart::Second, PairType::Tag) => {
+                panic!("the pair ({r}, {t}) is a tag; use `PairFirst<&{r}, {t}>`")
+            }
+            _ => {}
+        }
+        let (relationship, _) = components.pair_parts(pair).expect("a pair");
+        Self {
+            pair,
+            wildcard: components
+                .relationship_wildcard(relationship)
+                .expect("registered with the pair"),
+        }
+    }
+}
+
+/// Implements the query traits of a single-pair term, `$name<$generics>`, whose pair is
+/// `($R, $T)` and whose data `D` fetches the values of the pair's `$part`.
+macro_rules! pair_term {
+    ($name:ident<$first:ident, $second:ident>, $R:ty, $T:ty, $part:expr) => {
+        // SAFETY:
+        // `fetch` reads or writes the pair `(R, T)` on the current entity through `D`, with the
+        // pair's id as `D`'s state. The pair copies the descriptor of `D::Value`, as
+        // `init_state` and `get_state` check, so `D` accesses it as one of its own components.
+        // `update_component_access` adds read or write access to `(R, *)`, which stands for
+        // every pair of `R`, as `D` does, and panics when appropriate.
+        // `update_component_access` adds a `With` filter for `(R, T)` and `(R, *)`.
+        // This is sound because `matches_component_set` returns whether the set matches
+        // `(R, T)`, and every set with `(R, T)` matches `(R, *)`.
+        unsafe impl<$first, $second> WorldQuery for $name<$first, $second>
+        where
+            $R: Component,
+            $T: Component,
+            D: PairValueData,
+        {
+            type Fetch<'w> = <D as WorldQuery>::Fetch<'w>;
+            type State = PairTermState;
+
+            fn shrink_fetch<'wlong: 'wshort, 'wshort>(
+                fetch: Self::Fetch<'wlong>,
+            ) -> Self::Fetch<'wshort> {
+                D::shrink_fetch(fetch)
+            }
+
+            #[inline]
+            unsafe fn init_fetch<'w, 's>(
+                world: UnsafeWorldCell<'w>,
+                state: &'s Self::State,
+                last_run: Tick,
+                this_run: Tick,
+            ) -> Self::Fetch<'w> {
+                // SAFETY: the caller's guarantees hold for `D` with the pair's id, as above.
+                unsafe { D::init_fetch(world, &state.pair, last_run, this_run) }
+            }
+
+            // The pair's storage type is `D::Value`'s.
+            const IS_DENSE: bool = D::IS_DENSE;
+
+            #[inline]
+            unsafe fn set_archetype<'w, 's>(
+                fetch: &mut Self::Fetch<'w>,
+                state: &'s Self::State,
+                archetype_id: ArchetypeId,
+                archetype: &'w Archetype,
+                table_id: TableId,
+                table: &'w Table,
+            ) {
+                // SAFETY: the caller's guarantees hold for `D` with the pair's id, as above.
+                unsafe {
+                    D::set_archetype(fetch, &state.pair, archetype_id, archetype, table_id, table);
+                }
+            }
+
+            #[inline]
+            unsafe fn set_table<'w, 's>(
+                fetch: &mut Self::Fetch<'w>,
+                state: &'s Self::State,
+                table_id: TableId,
+                table: &'w Table,
+            ) {
+                // SAFETY: the caller's guarantees hold for `D` with the pair's id, as above.
+                unsafe { D::set_table(fetch, &state.pair, table_id, table) }
+            }
+
+            fn update_component_access(state: &Self::State, access: &mut FilteredAccess) {
+                if D::IS_WRITE {
+                    assert!(
+                        !access.access().has_read(state.wildcard),
+                        "{} conflicts with a previous access to a pair of the same relationship in this query. Mutable access must be unique.",
+                        DebugName::type_name::<Self>(),
+                    );
+                    access.add_write(state.wildcard);
+                } else {
+                    assert!(
+                        !access.access().has_write(state.wildcard),
+                        "{} conflicts with a previous access to a pair of the same relationship in this query. Shared access cannot coincide with exclusive access.",
+                        DebugName::type_name::<Self>(),
+                    );
+                    access.add_read(state.wildcard);
+                }
+                access.and_with(state.pair);
+            }
+
+            fn init_nested_access(
+                _state: &Self::State,
+                _component_access_set: &mut FilteredAccessSet,
+            ) -> Result<(), FilteredAccessSet> {
+                Ok(())
+            }
+
+            fn init_state(world: &mut World) -> Self::State {
+                PairTermState::init::<$R, $T>(world, $part)
+            }
+
+            fn get_state(components: &Components) -> Option<Self::State> {
+                PairTermState::get::<$R, $T>(components, $part)
+            }
+
+            fn matches_component_set(
+                state: &Self::State,
+                set_contains_id: &impl Fn(ComponentId) -> bool,
+            ) -> bool {
+                set_contains_id(state.pair)
+            }
+
+            fn update_archetypes(_state: &mut Self::State, _world: UnsafeWorldCell) {}
+        }
+
+        // SAFETY: the read-only form has the same state, and reads where `Self` reads or
+        // writes.
+        unsafe impl<$first, $second> QueryData for $name<$first, $second>
+        where
+            $R: Component,
+            $T: Component,
+            D: PairValueData,
+        {
+            const IS_READ_ONLY: bool = !D::IS_WRITE;
+            const IS_ARCHETYPAL: bool = true;
+            type ReadOnly = pair_term!(@read_only $name<$first, $second>);
+            type Item<'w, 's> = D::Item<'w, 's>;
+
+            fn shrink<'wlong: 'wshort, 'wshort, 's>(
+                item: Self::Item<'wlong, 's>,
+            ) -> Self::Item<'wshort, 's> {
+                D::shrink(item)
+            }
+
+            #[inline(always)]
+            unsafe fn fetch<'w, 's>(
+                state: &'s Self::State,
+                fetch: &mut Self::Fetch<'w>,
+                entity: Entity,
+                table_row: TableRow,
+            ) -> Option<Self::Item<'w, 's>> {
+                // SAFETY: the caller's guarantees hold for `D` with the pair's id, as above.
+                unsafe { D::fetch(&state.pair, fetch, entity, table_row) }
+            }
+
+            fn iter_access(state: &Self::State) -> impl Iterator<Item = EcsAccessType<'_>> {
+                core::iter::once(EcsAccessType::Component(if D::IS_WRITE {
+                    EcsAccessLevel::Write(state.wildcard)
+                } else {
+                    EcsAccessLevel::Read(state.wildcard)
+                }))
+            }
+        }
+
+        // SAFETY: `D` accesses only the current entity.
+        unsafe impl<$first, $second> IterQueryData for $name<$first, $second>
+        where
+            $R: Component,
+            $T: Component,
+            D: PairValueData + IterQueryData,
+        {
+        }
+
+        // SAFETY: `D` is read only.
+        unsafe impl<$first, $second> ReadOnlyQueryData for $name<$first, $second>
+        where
+            $R: Component,
+            $T: Component,
+            D: PairValueData<ReadOnlyData = D> + ReadOnlyQueryData,
+        {
+        }
+
+        // SAFETY: `D` accesses only the current entity.
+        unsafe impl<$first, $second> SingleEntityQueryData for $name<$first, $second>
+        where
+            $R: Component,
+            $T: Component,
+            D: PairValueData + SingleEntityQueryData,
+        {
+        }
+
+        impl<$first, $second> ReleaseStateQueryData for $name<$first, $second>
+        where
+            $R: Component,
+            $T: Component,
+            D: PairValueData + ReleaseStateQueryData,
+        {
+            fn release_state<'w>(item: Self::Item<'w, '_>) -> Self::Item<'w, 'static> {
+                D::release_state(item)
+            }
+        }
+
+        impl<$first, $second> ArchetypeQueryData for $name<$first, $second>
+        where
+            $R: Component,
+            $T: Component,
+            D: PairValueData + ArchetypeQueryData,
+        {
+        }
+    };
+    (@read_only PairFirst<$first:ident, $second:ident>) => {
+        PairFirst<D::ReadOnlyData, $second>
+    };
+    (@read_only PairSecond<$first:ident, $second:ident>) => {
+        PairSecond<$first, D::ReadOnlyData>
+    };
+}
+
+pair_term!(PairFirst<D, T>, D::Value, T, PairPart::First);
+pair_term!(PairSecond<R, D>, R, D::Value, PairPart::Second);
 
 #[cfg(test)]
 mod tests {
@@ -939,5 +1325,201 @@ mod tests {
             .collect();
         assert_eq!(pairs, vec![(t2, Likes(2))]);
         assert_eq!(world.entity(e).pairs::<Likes>().count(), 1);
+    }
+
+    /// A zero-sized relationship.
+    #[derive(Component)]
+    struct Eats;
+
+    #[derive(Component, Debug, PartialEq, Eq, Clone, Copy)]
+    struct Apples(u32);
+
+    #[derive(Component, Debug, PartialEq, Eq, Clone, Copy)]
+    #[component(storage = "SparseSet")]
+    struct Pears(u32);
+
+    /// A zero-sized component used as a pair target.
+    #[derive(Component)]
+    struct Begin;
+
+    #[test]
+    fn pair_terms_fetch_table_and_sparse_set_pairs() {
+        let mut world = World::new();
+        let begin = world.register_component::<Begin>().entity();
+        let e = world
+            .spawn(A)
+            .insert_pair_second::<Eats, Apples>(Apples(1))
+            .insert_pair_second::<Eats, Pears>(Pears(2))
+            .insert_pair(begin, Likes(3))
+            .insert_pair(begin, Owes(4))
+            .id();
+        let other = world.spawn(A).insert_pair(begin, Likes(5)).id();
+
+        let mut query = world.query::<(
+            PairSecond<Eats, &Apples>,
+            PairSecond<Eats, &Pears>,
+            PairFirst<&Likes, Begin>,
+            PairFirst<&Owes, Begin>,
+        )>();
+        assert_eq!(
+            query.single(&world).unwrap(),
+            (&Apples(1), &Pears(2), &Likes(3), &Owes(4))
+        );
+
+        let mut query = world.query::<(Entity, PairFirst<&Likes, Begin>)>();
+        let mut items: Vec<(Entity, Likes)> =
+            query.iter(&world).map(|(e, likes)| (e, *likes)).collect();
+        items.sort_by_key(|&(_, likes)| likes.0);
+        assert_eq!(items, vec![(e, Likes(3)), (other, Likes(5))]);
+
+        let mut query =
+            world.query_filtered::<(Entity, Option<PairSecond<Eats, &Pears>>), With<A>>();
+        let mut items: Vec<(Entity, Option<u32>)> = query
+            .iter(&world)
+            .map(|(e, pears)| (e, pears.map(|pears| pears.0)))
+            .collect();
+        items.sort();
+        let mut expected = vec![(e, Some(2)), (other, None)];
+        expected.sort();
+        assert_eq!(items, expected);
+
+        let mut query =
+            world.query::<(PairSecond<Eats, &mut Pears>, PairFirst<&mut Likes, Begin>)>();
+        let (mut pears, mut likes) = query.single_mut(&mut world).unwrap();
+        pears.0 += 10;
+        likes.0 += 10;
+        assert_eq!(
+            world.entity(e).get_pair_second::<Eats, Pears>(),
+            Some(&Pears(12))
+        );
+        assert_eq!(world.entity(e).get_pair::<Likes>(begin), Some(&Likes(13)));
+    }
+
+    #[test]
+    fn pair_terms_detect_changes() {
+        let mut world = World::new();
+        let e = world
+            .spawn_empty()
+            .insert_pair_second::<Eats, Apples>(Apples(1))
+            .id();
+        let system = world.register_system(|mut query: Query<PairSecond<Eats, &mut Apples>>| {
+            query.single_mut().unwrap().is_changed()
+        });
+        let changed = |world: &mut World| world.run_system(system).unwrap();
+        assert!(changed(&mut world));
+        assert!(!changed(&mut world));
+        world
+            .entity_mut(e)
+            .get_pair_second_mut::<Eats, Apples>()
+            .unwrap()
+            .0 += 1;
+        assert!(changed(&mut world));
+    }
+
+    #[test]
+    #[should_panic(expected = "use `PairSecond<")]
+    fn pair_first_on_a_target_typed_pair_panics() {
+        let mut world = World::new();
+        world.query::<PairFirst<&Eats, Apples>>();
+    }
+
+    #[test]
+    #[should_panic(expected = "use `PairFirst<")]
+    fn pair_second_on_a_relationship_typed_pair_panics() {
+        let mut world = World::new();
+        world.query::<PairSecond<Likes, &Apples>>();
+    }
+
+    #[test]
+    #[should_panic(expected = "is a tag")]
+    fn pair_second_on_a_tag_pair_panics() {
+        let mut world = World::new();
+        world.query::<PairSecond<Eats, &Begin>>();
+    }
+
+    #[test]
+    fn pairs_of_a_zero_sized_relationship_include_target_typed_pairs() {
+        let mut world = World::new();
+        let bob = world.spawn_empty().id();
+        let apples = world.register_component::<Apples>().entity();
+        let pears = world.register_component::<Pears>().entity();
+        world
+            .spawn_empty()
+            .insert_pair(bob, Eats)
+            .insert_pair_second::<Eats, Apples>(Apples(1))
+            .insert_pair_second::<Eats, Pears>(Pears(2));
+        let mut query = world.query::<Pairs<&Eats>>();
+        let mut targets: Vec<Entity> = query
+            .iter(&world)
+            .flat_map(|pairs| pairs.map(|(target, _)| target))
+            .collect();
+        targets.sort();
+        let mut expected = vec![bob, apples, pears];
+        expected.sort();
+        assert_eq!(targets, expected);
+
+        // Writing the zero-sized relationship marks the pair changed, and leaves its value.
+        world.increment_change_tick();
+        let mut query = world.query::<Pairs<&mut Eats>>();
+        for pairs in query.iter_mut(&mut world) {
+            for (_, mut eats) in pairs {
+                eats.set_changed();
+            }
+        }
+        let mut query = world.query::<PairSecond<Eats, &Apples>>();
+        assert_eq!(query.single(&world).unwrap(), &Apples(1));
+    }
+
+    #[test]
+    fn with_pair_of_a_zero_sized_relationship_is_not_dense() {
+        let mut world = World::new();
+        let with = world
+            .spawn(A)
+            .insert_pair_second::<Eats, Pears>(Pears(1))
+            .id();
+        // Same table as `with`: the pair is in a sparse set.
+        world.spawn(A);
+        let mut query = world.query_filtered::<Entity, (With<A>, WithPair<Eats>)>();
+        assert_eq!(query.iter(&world).collect::<Vec<_>>(), vec![with]);
+        let mut query = world.query_filtered::<Entity, (With<A>, WithoutPair<Eats>)>();
+        assert_eq!(query.iter(&world).count(), 1);
+    }
+
+    #[test]
+    fn pair_terms_access_their_relationship_wildcard() {
+        #[derive(Component)]
+        struct End;
+
+        let mut world = World::new();
+        // Reads of two pairs of one relationship do not conflict.
+        world.query::<(PairFirst<&Likes, Begin>, PairFirst<&Likes, End>)>();
+
+        let second = world.query::<PairSecond<Eats, &mut Apples>>();
+        let pairs = world.query::<Pairs<&Eats>>();
+        assert!(!second
+            .component_access()
+            .access()
+            .is_compatible(pairs.component_access().access()));
+        let plain = world.query::<&mut Apples>();
+        assert!(plain
+            .component_access()
+            .access()
+            .is_compatible(second.component_access().access()));
+
+        // The pair is locked, so despawning its target would leave a tombstone.
+        let pair = world.typed_pair_id::<Eats, Apples>();
+        assert!(world.components().is_delete_locked(pair));
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "conflicts with a previous access to a pair of the same relationship"
+    )]
+    fn writing_two_pairs_of_one_relationship_in_one_query_panics() {
+        #[derive(Component)]
+        struct End;
+
+        let mut world = World::new();
+        world.query::<(PairFirst<&mut Likes, Begin>, PairFirst<&mut Likes, End>)>();
     }
 }

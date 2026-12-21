@@ -1871,6 +1871,15 @@ impl<'a> EntityCommands<'a> {
         self.queue(entity_command::insert_pair(target, value))
     }
 
+    /// Inserts `value` as the pair `(R, T)` whose target is `T`'s component entity, replacing
+    /// the previous value of the pair.
+    ///
+    /// See [`EntityWorldMut::insert_pair_second`].
+    #[track_caller]
+    pub fn insert_pair_second<R: Component, T: Component>(&mut self, value: T) -> &mut Self {
+        self.queue(entity_command::insert_pair_second::<R, T>(value))
+    }
+
     /// Removes the pair `(R, target)` from the entity if it has it.
     #[track_caller]
     pub fn remove_pair<R: Component>(&mut self, target: Entity) -> &mut Self {

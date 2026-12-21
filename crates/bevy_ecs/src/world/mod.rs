@@ -396,7 +396,7 @@ impl World {
     pub fn register_component_hooks<T: Component>(&mut self) -> &mut ComponentHooks {
         let index = self.register_component::<T>();
         assert!(!self.archetypes.archetypes.iter().any(|a| a.contains(index)), "Components hooks cannot be modified if the component already exists in an archetype, use register_component if {} may already be in use", core::any::type_name::<T>());
-        assert!(self.components.pairs_of_relationship(index).is_empty(), "Components hooks cannot be modified once pairs of the component are registered, because pairs copy the hooks of their relationship: {}", core::any::type_name::<T>());
+        assert!(!self.components.is_pair_type_source(index), "Components hooks cannot be modified once pairs that copy the component are registered, because pairs copy the hooks of their type: {}", core::any::type_name::<T>());
         // SAFETY: We just created this component
         unsafe { self.components.get_hooks_mut(index).unwrap_unchecked() }
     }
@@ -409,7 +409,7 @@ impl World {
         id: ComponentId,
     ) -> Option<&mut ComponentHooks> {
         assert!(!self.archetypes.archetypes.iter().any(|a| a.contains(id)), "Components hooks cannot be modified if the component already exists in an archetype, use register_component if the component with id {id:?} may already be in use");
-        assert!(self.components.pairs_of_relationship(id).is_empty(), "Components hooks cannot be modified once pairs of the component are registered, because pairs copy the hooks of their relationship: {id:?}");
+        assert!(!self.components.is_pair_type_source(id), "Components hooks cannot be modified once pairs that copy the component are registered, because pairs copy the hooks of their type: {id:?}");
         self.components.get_hooks_mut(id)
     }
 

@@ -6,7 +6,7 @@ use crate::{
     change_detection::{ComponentTicks, MaybeLocation, MutUntyped, Tick},
     component::{
         assert_target_can_despawn, despawn_target_pairs, Component, ComponentId, Components,
-        Mutable, StorageType, LOW_COMPONENT_IDS,
+        Mutable, PairPart, StorageType, LOW_COMPONENT_IDS,
     },
     entity::{Entity, EntityCloner, EntityClonerBuilder, EntityLocation, OptIn, OptOut},
     event::{EntityEvent, EventTriggerState},
@@ -308,6 +308,20 @@ impl<'w> EntityWorldMut<'w> {
         self.as_readonly().get_pair(target)
     }
 
+    /// Gets the value of the pair `(R, T)` whose target is `T`'s component entity.
+    /// Returns `None` if the entity does not have the pair.
+    ///
+    /// # Panics
+    ///
+    /// If the entity has been despawned while this `EntityWorldMut` is still alive, or if the
+    /// pair is registered and does not store values of `T` (see
+    /// [`PairType`](crate::component::PairType)).
+    #[inline]
+    #[track_caller]
+    pub fn get_pair_second<R: Component, T: Component>(&self) -> Option<&'_ T> {
+        self.as_readonly().get_pair_second::<R, T>()
+    }
+
     /// Iterates over the targets and values of the current entity's pairs of `R`.
     ///
     /// # Panics
@@ -564,6 +578,23 @@ impl<'w> EntityWorldMut<'w> {
     ) -> Option<Mut<'_, R>> {
         // SAFETY: &mut self implies exclusive access for duration of returned value
         unsafe { self.as_unsafe_entity_cell().get_pair_mut(target) }
+    }
+
+    /// Gets mutable access to the value of the pair `(R, T)` whose target is `T`'s component
+    /// entity. Returns `None` if the entity does not have the pair.
+    ///
+    /// # Panics
+    ///
+    /// If the entity has been despawned while this `EntityWorldMut` is still alive, or if the
+    /// pair is registered and does not store values of `T` (see
+    /// [`PairType`](crate::component::PairType)).
+    #[inline]
+    #[track_caller]
+    pub fn get_pair_second_mut<R: Component, T: Component<Mutability = Mutable>>(
+        &mut self,
+    ) -> Option<Mut<'_, T>> {
+        // SAFETY: &mut self implies exclusive access for duration of returned value
+        unsafe { self.as_unsafe_entity_cell().get_pair_second_mut::<R, T>() }
     }
 
     /// Temporarily removes a [`Component`] `T` from this [`Entity`] and runs the
@@ -1557,19 +1588,53 @@ impl<'w> EntityWorldMut<'w> {
 
     /// Inserts `value` as the pair `(R, target)`, replacing the previous value of the pair.
     ///
-    /// This registers `R` and the pair if they are not registered yet. `R`'s hooks run with
-    /// [`HookContext::component_id`](crate::lifecycle::HookContext::component_id) set to the
-    /// pair's id.
+    /// This registers `R` and the pair if they are not registered yet. The pair must store
+    /// values of `R`, or be a tag (see [`PairType`](crate::component::PairType)). `R`'s hooks
+    /// run with [`HookContext::component_id`](crate::lifecycle::HookContext::component_id) set
+    /// to the pair's id.
     ///
     /// # Panics
     ///
-    /// If the entity has been despawned while this `EntityWorldMut` is still alive, or if
-    /// `target` is not spawned.
+    /// If the entity has been despawned while this `EntityWorldMut` is still alive, if
+    /// `target` is not spawned, or if the pair stores values of the component whose entity is
+    /// `target`. Use [`insert_pair_second`](Self::insert_pair_second) for those pairs.
     #[track_caller]
     pub fn insert_pair<R: Component>(&mut self, target: Entity, value: R) -> &mut Self {
         let pair = self.world_scope(|world| world.pair_id::<R>(target));
+        self.world
+            .components()
+            .assert_pair_stores(pair, PairPart::First);
         OwningPtr::make(value, |ptr| {
-            // SAFETY: pairs of `R` store values of `R`.
+            // SAFETY: the pair stores values of `R`, or is a tag, whose relationship `R` is
+            // zero-sized, as checked above.
+            unsafe { self.insert_by_id(pair, ptr) };
+        });
+        self
+    }
+
+    /// Inserts `value` as the pair `(R, T)` whose target is `T`'s component entity, replacing
+    /// the previous value of the pair.
+    ///
+    /// This registers `R`, `T` and the pair if they are not registered yet. The pair must store
+    /// values of `T`: `R` is zero-sized and has no [`PairIsTag`](crate::component::PairIsTag),
+    /// and `T` has a size (see [`PairType`](crate::component::PairType)). `T`'s hooks run with
+    /// [`HookContext::component_id`](crate::lifecycle::HookContext::component_id) set to the
+    /// pair's id.
+    ///
+    /// Remove the pair with [`remove_pair::<R>(T's entity)`](Self::remove_pair).
+    ///
+    /// # Panics
+    ///
+    /// If the entity has been despawned while this `EntityWorldMut` is still alive, or if the
+    /// pair does not store values of `T`.
+    #[track_caller]
+    pub fn insert_pair_second<R: Component, T: Component>(&mut self, value: T) -> &mut Self {
+        let pair = self.world_scope(World::typed_pair_id::<R, T>);
+        self.world
+            .components()
+            .assert_pair_stores(pair, PairPart::Second);
+        OwningPtr::make(value, |ptr| {
+            // SAFETY: the pair stores values of `T`, as checked above.
             unsafe { self.insert_by_id(pair, ptr) };
         });
         self

@@ -188,6 +188,35 @@ impl<'w> EntityMut<'w> {
         unsafe { self.cell.get_pair_mut(target) }
     }
 
+    /// Gets the value of the pair `(R, T)` whose target is `T`'s component entity.
+    /// Returns `None` if the entity does not have the pair.
+    ///
+    /// # Panics
+    ///
+    /// If the pair is registered and does not store values of `T` (see
+    /// [`PairType`](crate::component::PairType)).
+    #[inline]
+    #[track_caller]
+    pub fn get_pair_second<R: Component, T: Component>(&self) -> Option<&'_ T> {
+        self.as_readonly().get_pair_second::<R, T>()
+    }
+
+    /// Gets mutable access to the value of the pair `(R, T)` whose target is `T`'s component
+    /// entity. Returns `None` if the entity does not have the pair.
+    ///
+    /// # Panics
+    ///
+    /// If the pair is registered and does not store values of `T` (see
+    /// [`PairType`](crate::component::PairType)).
+    #[inline]
+    #[track_caller]
+    pub fn get_pair_second_mut<R: Component, T: Component<Mutability = Mutable>>(
+        &mut self,
+    ) -> Option<Mut<'_, T>> {
+        // SAFETY: &mut self implies exclusive access for duration of returned value
+        unsafe { self.cell.get_pair_second_mut::<R, T>() }
+    }
+
     /// Iterates over the targets and values of the current entity's pairs of `R`.
     pub fn pairs<R: Component>(&self) -> impl Iterator<Item = (Entity, &'_ R)> {
         self.as_readonly().pairs()

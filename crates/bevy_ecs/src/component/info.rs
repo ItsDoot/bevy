@@ -473,6 +473,12 @@ impl ComponentDescriptor {
         self.mutable
     }
 
+    /// Returns the layout of the component's values.
+    #[inline]
+    pub fn layout(&self) -> Layout {
+        self.layout
+    }
+
     /// Returns whether this component tracks a summary tick.
     ///
     /// Summary ticks are only supported for table components.

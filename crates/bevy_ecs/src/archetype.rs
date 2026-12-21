@@ -466,6 +466,7 @@ impl Archetype {
             if let ComponentKind::Pair {
                 relationship,
                 target,
+                ..
             } = info.kind()
             {
                 let pair = ArchetypePair {

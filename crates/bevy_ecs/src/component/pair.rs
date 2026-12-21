@@ -1,7 +1,14 @@
 //! Relationship pairs.
 //!
 //! A pair `(R, T)` is a component made from a relationship component `R` and a target entity
-//! `T`. It stores values of `R`, and an entity can hold one `(R, T)` for each target `T`.
+//! `T`. An entity can hold one `(R, T)` for each target `T`.
+//!
+//! What a pair stores is derived from its parts when it is registered (see [`PairType`]): values
+//! of `R` if `R` has a size, nothing if `R` is zero-sized and has [`PairIsTag`], values of the
+//! component whose entity is `T` if that component has a size, and nothing otherwise. Insert
+//! pairs that store their target's component with
+//! [`insert_pair_second`](crate::world::EntityWorldMut::insert_pair_second), and the others with
+//! [`insert_pair`](crate::world::EntityWorldMut::insert_pair).
 //!
 //! Each pair is a component of its own, with a [`ComponentId`] allocated the first time the pair
 //! is registered and a component entity that carries [`PairOf`]. Because pairs are ordinary
@@ -47,10 +54,12 @@ pub enum ComponentKind {
     Plain,
     /// The pair `(relationship, target)`.
     Pair {
-        /// The relationship component, whose values the pair stores.
+        /// The relationship component.
         relationship: ComponentId,
         /// The target entity.
         target: Entity,
+        /// What the pair stores.
+        ty: PairType,
     },
     /// `(R, *)` with `relationship: Some(R)`, or `(*, T)` with `target: Some(T)`.
     ///
@@ -62,6 +71,36 @@ pub enum ComponentKind {
         /// The target of `(*, T)`.
         target: Option<Entity>,
     },
+}
+
+/// What a pair `(R, T)` stores, derived when the pair is registered.
+///
+/// The first rule that applies picks it:
+/// 1. If `R` has a size, the pair stores `R`.
+/// 2. If `R` has [`PairIsTag`], the pair is a tag.
+/// 3. If `T` is the entity of a component that has a size, the pair stores that component.
+/// 4. Otherwise the pair is a tag.
+///
+/// A component "has a size" if it is a plain component whose layout is not zero-sized. Only
+/// zero-sized relationships can have [`PairIsTag`], so a tag pair's relationship is always
+/// zero-sized. The derived type does not change while the pair is registered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PairType {
+    /// The pair stores values of its relationship.
+    Relationship,
+    /// The pair stores values of the component whose entity is its target.
+    Target,
+    /// The pair stores no value. It copies its relationship's zero-sized descriptor.
+    Tag,
+}
+
+/// The part of a pair `(R, T)` whose values a typed accessor reads or writes: `R` for
+/// [`First`](PairPart::First), or the component whose entity is `T` for
+/// [`Second`](PairPart::Second).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PairPart {
+    First,
+    Second,
 }
 
 impl ComponentKind {
@@ -121,6 +160,8 @@ pub(crate) struct PairIndex {
     exclusive: HashSet<ComponentId>,
     /// The [`OnDespawnTarget`] of relationships that do not use the default.
     on_despawn_target: HashMap<ComponentId, OnDespawnTarget>,
+    /// Relationships whose entity has [`PairIsTag`].
+    tag: HashSet<ComponentId>,
 }
 
 /// Makes the relationship whose component entity it is inserted on exclusive: an entity has at
@@ -162,13 +203,13 @@ impl Exclusive {
                 "`Exclusive` can only be inserted on a component entity, and {entity} is not one"
             );
         };
-        assert_not_paired(components, id);
+        assert_not_paired(components, id, "Exclusive");
         world.commands().queue(move |world: &mut World| {
             if world.get::<Exclusive>(entity).is_none() {
                 return;
             }
             // A pair may have been registered by a command queued before this one.
-            assert_not_paired(world.components(), id);
+            assert_not_paired(world.components(), id, "Exclusive");
             world.components.pairs.exclusive.insert(id);
         });
     }
@@ -184,31 +225,110 @@ impl Exclusive {
                 // Inserted again.
                 return;
             }
-            assert_not_paired(world.components(), id);
+            assert_not_paired(world.components(), id, "Exclusive");
             world.components.pairs.exclusive.remove(&id);
         });
     }
 }
 
-fn assert_not_paired(components: &Components, relationship: ComponentId) {
+/// Makes every pair of the relationship whose component entity it is inserted on a tag, even
+/// when the pair's target is the entity of a component that has a size. See [`PairType`].
+///
+/// Insert this on `R`'s entity before any pair of `R` is registered.
+///
+/// # Panics
+///
+/// Inserting it panics if the entity is not a component entity, if it is a pair or a
+/// wildcard, if the component has a size, or if a pair of the relationship is already
+/// registered. Removing it panics while pairs of the relationship are registered.
+///
+/// ```
+/// # use bevy_ecs::{component::{PairIsTag, PairType}, prelude::*};
+/// #[derive(Component)]
+/// struct ParentOf;
+///
+/// #[derive(Component)]
+/// struct Position(f32, f32);
+///
+/// let mut world = World::new();
+/// let parent_of = world.register_component::<ParentOf>();
+/// world.entity_mut(parent_of.entity()).insert(PairIsTag);
+/// let position = world.register_component::<Position>().entity();
+/// // Without `PairIsTag`, `(ParentOf, Position)` would store a `Position`.
+/// world.spawn_empty().insert_pair(position, ParentOf);
+/// let pair = world.pair_id::<ParentOf>(position);
+/// assert_eq!(world.components().pair_type(pair), Some(PairType::Tag));
+/// ```
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[component(immutable, on_insert, on_remove, clone_behavior = Ignore)]
+#[cfg_attr(feature = "bevy_reflect", derive(Reflect), reflect(Component, Debug))]
+pub struct PairIsTag;
+
+impl PairIsTag {
+    fn on_insert(mut world: DeferredWorld, context: HookContext) {
+        let entity = context.entity;
+        let components = world.components();
+        let Some(id) = components.id_of(entity) else {
+            panic!(
+                "`PairIsTag` can only be inserted on a component entity, and {entity} is not one"
+            );
+        };
+        assert_not_paired(components, id, "PairIsTag");
+        let info = components.get_info(id).expect("registered");
+        assert!(
+            info.layout().size() == 0,
+            "{} has a size, so its pairs store it and cannot be tags",
+            info.name()
+        );
+        world.commands().queue(move |world: &mut World| {
+            if world.get::<PairIsTag>(entity).is_none() {
+                return;
+            }
+            // A pair may have been registered by a command queued before this one.
+            assert_not_paired(world.components(), id, "PairIsTag");
+            world.components.pairs.tag.insert(id);
+        });
+    }
+
+    fn on_remove(mut world: DeferredWorld, context: HookContext) {
+        let entity = context.entity;
+        world.commands().queue(move |world: &mut World| {
+            let Some(id) = world.components().id_of(entity) else {
+                // The relationship was unregistered with its pairs.
+                return;
+            };
+            if world.get::<PairIsTag>(entity).is_some() {
+                // Inserted again.
+                return;
+            }
+            assert_not_paired(world.components(), id, "PairIsTag");
+            world.components.pairs.tag.remove(&id);
+        });
+    }
+}
+
+/// Panics if `relationship` is a pair or a wildcard, or if a pair of it is registered, so that
+/// the relationship trait `name` cannot be inserted on it or removed from it.
+fn assert_not_paired(components: &Components, relationship: ComponentId, name: &str) {
     let info = components.get_info(relationship).expect("registered");
     assert!(
         !info.kind().is_pair_or_wildcard(),
-        "{} is a pair or a wildcard, which cannot be exclusive",
+        "{} is a pair or a wildcard, which cannot have `{name}`",
         info.name()
     );
     assert!(
         components.relationship_wildcard(relationship).is_none(),
-        "the relationship {} cannot change whether it is exclusive once a pair of it is registered",
+        "the relationship {} cannot gain or lose `{name}` once a pair of it is registered",
         info.name()
     );
 }
 
 impl PairIndex {
-    /// Forgets that the unregistered component `id` is an exclusive relationship.
+    /// Forgets the relationship traits of the unregistered component `id`.
     pub(super) fn forget_relationship(&mut self, id: ComponentId) {
         self.exclusive.remove(&id);
         self.on_despawn_target.remove(&id);
+        self.tag.remove(&id);
     }
 }
 
@@ -252,6 +372,7 @@ impl Components {
             ComponentKind::Pair {
                 relationship,
                 target,
+                ..
             } => Some((relationship, target)),
             ComponentKind::Wildcard {
                 relationship: Some(relationship),
@@ -295,6 +416,122 @@ impl Components {
     #[inline]
     pub fn is_exclusive(&self, relationship: ComponentId) -> bool {
         !self.pairs.exclusive.is_empty() && self.pairs.exclusive.contains(&relationship)
+    }
+
+    /// Returns `true` if the relationship `R` has [`PairIsTag`].
+    #[inline]
+    pub fn is_pair_tag(&self, relationship: ComponentId) -> bool {
+        !self.pairs.tag.is_empty() && self.pairs.tag.contains(&relationship)
+    }
+
+    /// Returns what the pair `id` stores, or `None` if `id` is not a pair.
+    #[inline]
+    pub fn pair_type(&self, id: ComponentId) -> Option<PairType> {
+        match self.get_info(id)?.kind() {
+            ComponentKind::Pair { ty, .. } => Some(ty),
+            _ => None,
+        }
+    }
+
+    /// Returns the component whose entity is `entity`, if it is a plain component that has a
+    /// size. A pair targeting `entity` can then store values of it. See [`PairType`].
+    fn sized_component_of(&self, entity: Entity) -> Option<ComponentId> {
+        let id = self.id_of(entity)?;
+        let info = self.get_info(id)?;
+        (info.kind() == ComponentKind::Plain && info.layout().size() > 0).then_some(id)
+    }
+
+    /// Derives what the pair `(relationship, target)` stores. See [`PairType`].
+    ///
+    /// `relationship` must be registered.
+    fn derive_pair_type(&self, relationship: ComponentId, target: Entity) -> PairType {
+        let info = self.get_info(relationship).expect("registered");
+        if info.layout().size() > 0 {
+            PairType::Relationship
+        } else if self.is_pair_tag(relationship) {
+            PairType::Tag
+        } else if self.sized_component_of(target).is_some() {
+            PairType::Target
+        } else {
+            PairType::Tag
+        }
+    }
+
+    /// Panics unless typed accessors can read and write the pair `pair` as values of its
+    /// `part`: of its relationship for [`PairPart::First`], which needs a pair that is not
+    /// [`PairType::Target`], or of the component whose entity is its target for
+    /// [`PairPart::Second`], which needs a [`PairType::Target`] pair.
+    ///
+    /// A [`PairType::Tag`] pair's relationship is zero-sized, so writing it is a no-op.
+    #[track_caller]
+    pub(crate) fn assert_pair_stores(&self, pair: ComponentId, part: PairPart) {
+        let ty = self.pair_type(pair).expect("a registered pair");
+        let ok = match part {
+            PairPart::First => ty != PairType::Target,
+            PairPart::Second => ty == PairType::Target,
+        };
+        if ok {
+            return;
+        }
+        let name = self.get_name(pair).expect("registered");
+        let (relationship, target) = self.pair_parts(pair).expect("a pair");
+        match ty {
+            PairType::Target => panic!(
+                "the pair {name} stores values of its target {}, not of its relationship; use the `_second` form, e.g. `insert_pair_second`",
+                self.target_name(target)
+            ),
+            PairType::Relationship => panic!(
+                "the pair {name} stores values of its relationship {}; use the first form, e.g. `insert_pair`",
+                self.target_name(relationship.entity())
+            ),
+            PairType::Tag => panic!(
+                "the pair {name} is a tag; use the first form with its relationship, e.g. `insert_pair`"
+            ),
+        }
+    }
+
+    /// The name of a target in the name of a pair: its component name if it is a component.
+    fn target_name(&self, target: Entity) -> String {
+        if target == WILDCARD.entity() {
+            return String::from("*");
+        }
+        match self.id_of(target).and_then(|id| self.get_name(id)) {
+            Some(name) => format!("{name}"),
+            None => format!("{target}"),
+        }
+    }
+
+    /// Returns `true` if registered pairs copy the descriptor and hooks of `id`: pairs of `id`
+    /// as relationship, and pairs targeting `id`'s entity that store values of `id`.
+    pub(crate) fn is_pair_type_source(&self, id: ComponentId) -> bool {
+        !self.pairs_of_relationship(id).is_empty()
+            || self
+                .pairs_of_target(id.entity())
+                .iter()
+                .any(|&pair| self.pair_type(pair) == Some(PairType::Target))
+    }
+
+    /// Panics if `entity` cannot become a component with `layout`, because a pair targeting it
+    /// was registered as a tag and would store the component under the rules of [`PairType`].
+    pub(crate) fn assert_can_define_at(&self, entity: Entity, layout: Layout) {
+        if layout.size() == 0 {
+            return;
+        }
+        for &pair in self.pairs_of_target(entity) {
+            let Some(ComponentKind::Pair {
+                relationship,
+                ty: PairType::Tag,
+                ..
+            }) = self.get_info(pair).map(ComponentInfo::kind)
+            else {
+                continue;
+            };
+            assert!(
+                self.is_pair_tag(relationship),
+                "cannot define a component that has a size at {entity}: the pair {} was registered as a tag, and would store the component",
+                self.get_name(pair).expect("registered")
+            );
+        }
     }
 
     /// Returns the [`OnDespawnTarget`] of the relationship `R`.
@@ -343,6 +580,7 @@ impl Components {
             ComponentKind::Pair {
                 relationship,
                 target,
+                ..
             } => {
                 index.pairs.remove(&(relationship, target));
                 if let Some(record) = index.relationships.get_mut(&relationship) {
@@ -375,10 +613,12 @@ impl ComponentsRegistrator<'_> {
     /// `(relationship, WILDCARD.entity())` registers and returns only `(R, *)`, and
     /// `(WILDCARD, target)` only `(*, T)`.
     ///
-    /// The pair stores values of the relationship: it copies the relationship's layout, drop
-    /// function, storage type, mutability, clone behavior and hooks. It has no
+    /// What the pair stores is derived from its parts (see [`PairType`]): the relationship's
+    /// values, the values of the component whose entity is the target, or nothing. The pair
+    /// copies the layout, drop function, storage type, mutability, clone behavior and hooks of
+    /// the component it stores, or of the relationship if it is a tag. It has no
     /// [`TypeId`](core::any::TypeId), so it can be unregistered, and it has no required
-    /// components even if the relationship does.
+    /// components even if the component it copies does.
     ///
     /// The entity of the pair is spawned by the next
     /// [`World::flush`](crate::world::World::flush).
@@ -410,14 +650,26 @@ impl ComponentsRegistrator<'_> {
         }
         self.register_target_wildcard(target);
 
-        // SAFETY: `relationship` was checked above.
-        let info = unsafe { self.get_info_unchecked(relationship) };
-        let name = format!("({}, {})", info.name(), self.target_name(target));
+        let ty = self.derive_pair_type(relationship, target);
+        let source = match ty {
+            PairType::Relationship | PairType::Tag => relationship,
+            // `derive_pair_type` checked that the target is a component.
+            PairType::Target => self.sized_component_of(target).unwrap(),
+        };
+        let name = format!(
+            "({}, {})",
+            self.target_name(relationship.entity()),
+            self.target_name(target)
+        );
+        // SAFETY: `relationship` was checked above, and `source` is either it or a registered
+        // component.
+        let info = unsafe { self.get_info_unchecked(source) };
         let descriptor = info.descriptor.for_pair(name);
         let hooks = info.hooks.clone();
         let kind = ComponentKind::Pair {
             relationship,
             target,
+            ty,
         };
         let id = self.register_pair_inner(descriptor, kind);
         let components = &mut *self.components;
@@ -491,17 +743,6 @@ impl ComponentsRegistrator<'_> {
         unsafe { self.components.components.get_mut(id).unwrap_unchecked() }.kind = kind;
         id
     }
-
-    /// The name of a target in the name of a pair: its component name if it is a component.
-    fn target_name(&self, target: Entity) -> String {
-        if target == WILDCARD.entity() {
-            return String::from("*");
-        }
-        match self.id_of(target).and_then(|id| self.get_name(id)) {
-            Some(name) => format!("{name}"),
-            None => format!("{target}"),
-        }
-    }
 }
 
 fn wildcard_descriptor(name: String) -> ComponentDescriptor {
@@ -557,6 +798,16 @@ impl World {
     pub fn pair_id<R: Component>(&mut self, target: Entity) -> ComponentId {
         let relationship = self.register_component::<R>();
         self.register_pair(relationship, target)
+    }
+
+    /// Registers `R`, `T` and the pair `(R, T)` whose target is `T`'s component entity, and
+    /// returns the pair's id.
+    ///
+    /// The pair stores values of `T` if `R` is zero-sized, has no [`PairIsTag`] and `T` has a
+    /// size. See [`PairType`].
+    pub fn typed_pair_id<R: Component, T: Component>(&mut self) -> ComponentId {
+        let target = self.register_component::<T>().entity();
+        self.pair_id::<R>(target)
     }
 }
 
@@ -812,7 +1063,8 @@ mod tests {
             info.kind(),
             ComponentKind::Pair {
                 relationship: likes,
-                target: t
+                target: t,
+                ty: PairType::Relationship,
             }
         );
     }
@@ -1244,7 +1496,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "once pairs of the component are registered")]
+    #[should_panic(expected = "once pairs that copy the component are registered")]
     fn changing_hooks_after_registering_pairs_panics() {
         let mut world = World::new();
         let t = world.spawn_empty().id();
@@ -1582,5 +1834,453 @@ mod tests {
         world.despawn(add);
         assert!(!world.entity(e).archetype().has_add_observer());
         assert!(world.entity(e).archetype().has_remove_observer());
+    }
+
+    /// A zero-sized relationship.
+    #[derive(Component)]
+    struct Eats;
+
+    /// A sized component used as a pair target.
+    #[derive(Component, Debug, PartialEq, Eq)]
+    struct Apples(u32);
+
+    /// A zero-sized component used as a pair target.
+    #[derive(Component)]
+    struct Begin;
+
+    fn pair_info(world: &World, pair: ComponentId) -> &ComponentInfo {
+        world.components().get_info(pair).unwrap()
+    }
+
+    #[test]
+    fn sized_relationships_store_themselves() {
+        let mut world = World::new();
+        let apples = world.register_component::<Apples>().entity();
+        let t = world.spawn_empty().id();
+        let likes = world.register_component::<Likes>();
+        for target in [t, apples] {
+            let pair = world.register_pair(likes, target);
+            assert_eq!(
+                world.components().pair_type(pair),
+                Some(PairType::Relationship)
+            );
+            assert_eq!(pair_info(&world, pair).layout(), Layout::new::<Likes>());
+        }
+        assert_eq!(world.components().pair_type(likes), None);
+    }
+
+    #[test]
+    fn zero_sized_relationships_store_sized_targets() {
+        #[derive(Resource, Default)]
+        struct Seen(Vec<(&'static str, ComponentId)>);
+
+        #[derive(Component)]
+        #[component(
+            immutable,
+            storage = "SparseSet",
+            on_add = record_add,
+            on_remove = record_remove
+        )]
+        struct Hooked(#[expect(dead_code, reason = "gives the component a size")] u64);
+
+        fn record_add(mut world: DeferredWorld, context: HookContext) {
+            world
+                .resource_mut::<Seen>()
+                .0
+                .push(("add", context.component_id));
+        }
+        fn record_remove(mut world: DeferredWorld, context: HookContext) {
+            world
+                .resource_mut::<Seen>()
+                .0
+                .push(("remove", context.component_id));
+        }
+
+        let mut world = World::new();
+        world.init_resource::<Seen>();
+        let hooked = world.register_component::<Hooked>().entity();
+        let pair = world.pair_id::<Eats>(hooked);
+        assert_eq!(world.components().pair_type(pair), Some(PairType::Target));
+        let info = pair_info(&world, pair);
+        assert_eq!(info.layout(), Layout::new::<Hooked>());
+        assert_eq!(info.storage_type(), StorageType::SparseSet);
+        assert!(!info.mutable());
+        assert_eq!(info.type_id(), None);
+        let e = world.spawn_empty().id();
+        OwningPtr::make(Hooked(1), |ptr| {
+            // SAFETY: the pair stores `Hooked`.
+            unsafe { world.entity_mut(e).insert_by_id(pair, ptr) };
+        });
+        // Stored like `Hooked`: in a sparse set, although `Eats` is a table component.
+        assert!(world
+            .storages()
+            .sparse_sets
+            .get(pair)
+            .is_some_and(|set| set.contains(e)));
+        world.entity_mut(e).remove_by_id(pair);
+        assert_eq!(
+            world.resource::<Seen>().0,
+            alloc::vec![("add", pair), ("remove", pair)]
+        );
+    }
+
+    #[test]
+    fn target_typed_pairs_drop_their_values() {
+        #[derive(Component)]
+        struct Counted(#[expect(dead_code, reason = "dropped to count")] Arc<()>);
+
+        let token = Arc::new(());
+        let mut world = World::new();
+        let counted = world.register_component::<Counted>().entity();
+        let pair = world.pair_id::<Eats>(counted);
+        assert_eq!(world.components().pair_type(pair), Some(PairType::Target));
+        let insert = |world: &mut World| {
+            let e = world.spawn_empty().id();
+            OwningPtr::make(Counted(token.clone()), |ptr| {
+                // SAFETY: the pair stores `Counted`.
+                unsafe { world.entity_mut(e).insert_by_id(pair, ptr) };
+            });
+            e
+        };
+        let removed = insert(&mut world);
+        let despawned = insert(&mut world);
+        assert_eq!(Arc::strong_count(&token), 3);
+        world.entity_mut(removed).remove_by_id(pair);
+        assert_eq!(Arc::strong_count(&token), 2);
+        world.despawn(despawned);
+        assert_eq!(Arc::strong_count(&token), 1);
+    }
+
+    #[test]
+    fn despawning_a_dynamic_target_drops_target_typed_values() {
+        /// # Safety
+        ///
+        /// `ptr` must point to an `Arc<()>`.
+        unsafe fn drop_arc(ptr: OwningPtr<'_>) {
+            // SAFETY: ensured by the caller.
+            unsafe { ptr.drop_as::<Arc<()>>() };
+        }
+
+        let token = Arc::new(());
+        let mut world = World::new();
+        // SAFETY: `drop_arc` drops the values of this layout, and `Arc<()>` is `Send + Sync`.
+        let descriptor = unsafe {
+            ComponentDescriptor::new_with_layout(
+                "Counted",
+                StorageType::Table,
+                Layout::new::<Arc<()>>(),
+                Some(drop_arc),
+                true,
+                false,
+                ComponentCloneBehavior::Ignore,
+                None,
+            )
+        };
+        let counted = world.spawn(ComponentDefinition::new(descriptor)).id();
+        let pair = world.pair_id::<Eats>(counted);
+        assert_eq!(world.components().pair_type(pair), Some(PairType::Target));
+        for _ in 0..2 {
+            let e = world.spawn(A).id();
+            OwningPtr::make(token.clone(), |ptr| {
+                // SAFETY: the pair stores `Arc<()>`.
+                unsafe { world.entity_mut(e).insert_by_id(pair, ptr) };
+            });
+        }
+        assert_eq!(Arc::strong_count(&token), 3);
+        world.despawn(counted);
+        assert_eq!(Arc::strong_count(&token), 1);
+        assert!(world.components().get_info(pair).is_none());
+    }
+
+    #[test]
+    fn zero_sized_pairs_without_a_sized_part_are_tags() {
+        let mut world = World::new();
+        let begin = world.register_component::<Begin>().entity();
+        let t = world.spawn_empty().id();
+        let eats = world.register_component::<Eats>();
+        for target in [t, begin] {
+            let pair = world.register_pair(eats, target);
+            assert_eq!(world.components().pair_type(pair), Some(PairType::Tag));
+            assert_eq!(pair_info(&world, pair).layout(), Layout::new::<Eats>());
+        }
+    }
+
+    #[test]
+    fn pair_is_tag_makes_pairs_with_sized_targets_tags() {
+        let mut world = World::new();
+        let eats = world.register_component::<Eats>();
+        world.entity_mut(eats.entity()).insert(PairIsTag);
+        assert!(world.components().is_pair_tag(eats));
+        let apples = world.register_component::<Apples>().entity();
+        let pair = world.register_pair(eats, apples);
+        assert_eq!(world.components().pair_type(pair), Some(PairType::Tag));
+        assert_eq!(pair_info(&world, pair).layout(), Layout::new::<Eats>());
+    }
+
+    #[test]
+    #[should_panic(expected = "has a size")]
+    fn pair_is_tag_on_a_sized_relationship_panics() {
+        let mut world = World::new();
+        let likes = world.register_component::<Likes>();
+        world.entity_mut(likes.entity()).insert(PairIsTag);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot gain or lose `PairIsTag` once a pair of it is registered")]
+    fn pair_is_tag_on_a_paired_relationship_panics() {
+        let mut world = World::new();
+        let apples = world.register_component::<Apples>().entity();
+        let eats = world.register_component::<Eats>();
+        world.register_pair(eats, apples);
+        world.entity_mut(eats.entity()).insert(PairIsTag);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot gain or lose `PairIsTag` once a pair of it is registered")]
+    fn removing_pair_is_tag_from_a_paired_relationship_panics() {
+        let mut world = World::new();
+        let eats = world.register_component::<Eats>();
+        world.entity_mut(eats.entity()).insert(PairIsTag);
+        let t = world.spawn_empty().id();
+        world.register_pair(eats, t);
+        world.entity_mut(eats.entity()).remove::<PairIsTag>();
+    }
+
+    fn u32_descriptor() -> ComponentDescriptor {
+        // SAFETY: `u32` needs no drop and is `Send + Sync`.
+        unsafe {
+            ComponentDescriptor::new_with_layout(
+                "Dynamic",
+                StorageType::Table,
+                Layout::new::<u32>(),
+                None,
+                true,
+                false,
+                ComponentCloneBehavior::Default,
+                None,
+            )
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "was registered as a tag, and would store the component")]
+    fn defining_a_sized_component_at_a_tag_target_panics() {
+        let mut world = World::new();
+        let bob = world.spawn_empty().id();
+        world.pair_id::<Eats>(bob);
+        world
+            .entity_mut(bob)
+            .insert(ComponentDefinition::new(u32_descriptor()));
+    }
+
+    #[test]
+    fn defining_a_component_at_a_target_of_sized_or_tag_relationships() {
+        #[derive(Component)]
+        struct ParentOf;
+
+        let mut world = World::new();
+        let parent_of = world.register_component::<ParentOf>();
+        world.entity_mut(parent_of.entity()).insert(PairIsTag);
+        let bob = world.spawn_empty().id();
+        world.pair_id::<Likes>(bob);
+        world.pair_id::<ParentOf>(bob);
+        world
+            .entity_mut(bob)
+            .insert(ComponentDefinition::new(u32_descriptor()));
+        assert!(world.components().id_of(bob).is_some());
+    }
+
+    #[test]
+    #[should_panic(expected = "once pairs that copy the component are registered")]
+    fn changing_the_hooks_of_a_pair_type_panics() {
+        let mut world = World::new();
+        let apples = world.register_component::<Apples>().entity();
+        world.pair_id::<Eats>(apples);
+        let _ = world.register_component_hooks::<Apples>();
+    }
+
+    #[test]
+    fn typed_pairs_follow_the_pair_type() {
+        #[derive(Component, Debug, PartialEq)]
+        struct Position(f32, f32);
+        #[derive(Component)]
+        struct End;
+        #[derive(Component)]
+        struct ParentOf;
+
+        let mut world = World::new();
+        let parent_of = world.register_component::<ParentOf>();
+        world.entity_mut(parent_of.entity()).insert(PairIsTag);
+        let bob = world.spawn_empty().id();
+        let begin = world.register_component::<Begin>().entity();
+        let end = world.register_component::<End>().entity();
+        let position = world.register_component::<Position>().entity();
+        let apples = world.register_component::<Apples>().entity();
+
+        let e = world
+            .spawn_empty()
+            .insert_pair(begin, Position(0., 0.))
+            .insert_pair(end, Position(10., 20.))
+            .insert_pair_second::<Eats, Apples>(Apples(3))
+            .insert_pair(bob, Eats)
+            .insert_pair(position, ParentOf)
+            .id();
+
+        let components = world.components();
+        let pair_type = |pair| components.pair_type(pair);
+        let eats = components.component_id::<Eats>().unwrap();
+        let position_id = components.component_id::<Position>().unwrap();
+        assert_eq!(
+            pair_type(components.pair_id(position_id, begin).unwrap()),
+            Some(PairType::Relationship)
+        );
+        assert_eq!(
+            pair_type(components.pair_id(eats, apples).unwrap()),
+            Some(PairType::Target)
+        );
+        assert_eq!(
+            pair_type(components.pair_id(eats, bob).unwrap()),
+            Some(PairType::Tag)
+        );
+        assert_eq!(
+            pair_type(components.pair_id(parent_of, position).unwrap()),
+            Some(PairType::Tag)
+        );
+
+        let entity = world.entity(e);
+        assert_eq!(entity.get_pair::<Position>(end), Some(&Position(10., 20.)));
+        assert_eq!(entity.get_pair_second::<Eats, Apples>(), Some(&Apples(3)));
+        assert!(entity.get_pair::<Eats>(apples).is_some());
+        assert!(entity.get_pair::<Eats>(bob).is_some());
+        assert!(entity.get_pair::<Eats>(begin).is_none());
+        assert!(entity.get_pair::<ParentOf>(position).is_some());
+        let mut targets: Vec<Entity> = entity.pairs::<Eats>().map(|(t, _)| t).collect();
+        targets.sort();
+        let mut expected = alloc::vec![apples, bob];
+        expected.sort();
+        assert_eq!(targets, expected);
+
+        world
+            .entity_mut(e)
+            .get_pair_second_mut::<Eats, Apples>()
+            .unwrap()
+            .0 += 1;
+        assert_eq!(
+            world.entity(e).get_pair_second::<Eats, Apples>(),
+            Some(&Apples(4))
+        );
+        let mut entity_mut = world.get_entity_mut(e).unwrap().into_mutable();
+        entity_mut.get_pair_second_mut::<Eats, Apples>().unwrap().0 += 1;
+        assert_eq!(
+            entity_mut.get_pair_second::<Eats, Apples>(),
+            Some(&Apples(5))
+        );
+
+        world.entity_mut(e).remove_pair::<Eats>(apples);
+        assert_eq!(world.entity(e).get_pair_second::<Eats, Apples>(), None);
+        assert!(world.entity(e).get_pair::<Eats>(bob).is_some());
+    }
+
+    #[test]
+    fn insert_pair_second_with_commands() {
+        let mut world = World::new();
+        let e = world.spawn_empty().id();
+        world
+            .commands()
+            .entity(e)
+            .insert_pair_second::<Eats, Apples>(Apples(1));
+        world.flush();
+        assert_eq!(
+            world.entity(e).get_pair_second::<Eats, Apples>(),
+            Some(&Apples(1))
+        );
+    }
+
+    #[test]
+    fn zero_sized_relationships_change_target_typed_pairs() {
+        let mut world = World::new();
+        let apples = world.register_component::<Apples>().entity();
+        let e = world
+            .spawn_empty()
+            .insert_pair_second::<Eats, Apples>(Apples(1))
+            .id();
+        world.clear_trackers();
+        let pair = world.typed_pair_id::<Eats, Apples>();
+        let changed = |world: &World| {
+            world
+                .entity(e)
+                .get_change_ticks_by_id(pair)
+                .unwrap()
+                .is_changed(world.last_change_tick(), world.read_change_tick())
+        };
+        assert!(!changed(&world));
+        world
+            .entity_mut(e)
+            .get_pair_mut::<Eats>(apples)
+            .unwrap()
+            .set_changed();
+        assert!(changed(&world));
+        assert_eq!(
+            world.entity(e).get_pair_second::<Eats, Apples>(),
+            Some(&Apples(1))
+        );
+    }
+
+    #[test]
+    fn over_aligned_zero_sized_relationships_read_target_typed_pairs() {
+        #[derive(Component)]
+        #[repr(align(64))]
+        struct Aligned;
+
+        let mut world = World::new();
+        let apples = world.register_component::<Apples>().entity();
+        let e = world
+            .spawn_empty()
+            .insert_pair_second::<Aligned, Apples>(Apples(1))
+            .id();
+        let entity = world.entity(e);
+        let value: *const Aligned = entity.get_pair::<Aligned>(apples).unwrap();
+        assert!(value.is_aligned());
+        assert_eq!(entity.pairs::<Aligned>().count(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "not of its relationship")]
+    fn insert_pair_on_a_target_typed_pair_panics() {
+        let mut world = World::new();
+        let apples = world.register_component::<Apples>().entity();
+        world.spawn_empty().insert_pair(apples, Eats);
+    }
+
+    #[test]
+    #[should_panic(expected = "stores values of its relationship")]
+    fn insert_pair_second_on_a_relationship_typed_pair_panics() {
+        let mut world = World::new();
+        world
+            .spawn_empty()
+            .insert_pair_second::<Likes, Apples>(Apples(1));
+    }
+
+    #[test]
+    #[should_panic(expected = "is a tag")]
+    fn insert_pair_second_on_a_tag_pair_panics() {
+        #[derive(Component)]
+        struct ParentOf;
+
+        let mut world = World::new();
+        let parent_of = world.register_component::<ParentOf>();
+        world.entity_mut(parent_of.entity()).insert(PairIsTag);
+        world
+            .spawn_empty()
+            .insert_pair_second::<ParentOf, Apples>(Apples(1));
+    }
+
+    #[test]
+    #[should_panic(expected = "stores values of its relationship")]
+    fn get_pair_second_on_a_relationship_typed_pair_panics() {
+        let mut world = World::new();
+        let apples = world.register_component::<Apples>().entity();
+        let e = world.spawn_empty().insert_pair(apples, Likes(1)).id();
+        world.entity(e).get_pair_second::<Likes, Apples>();
     }
 }

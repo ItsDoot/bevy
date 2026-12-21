@@ -413,6 +413,13 @@ impl ComponentDefinition {
             world.components().id_of(entity).is_none(),
             "cannot define a component at entity {entity}, which is already a component entity"
         );
+        let layout = world
+            .entity(entity)
+            .get::<ComponentDefinition>()
+            .unwrap()
+            .0
+            .layout();
+        world.components().assert_can_define_at(entity, layout);
         world
             .commands()
             .queue(move |world: &mut World| define_component(world, entity));
@@ -434,6 +441,10 @@ fn define_component(world: &mut World, entity: Entity) {
         return;
     }
     let descriptor = definition.0.clone();
+    // A pair targeting `entity` may have been registered by a command queued before this one.
+    world
+        .components()
+        .assert_can_define_at(entity, descriptor.layout());
     let id = ComponentId::from_entity_unchecked(entity);
     // SAFETY: `id` is not registered. Its index is not a low index, which only the world
     // allocates, and the entity cannot be despawned once it has `IsComponent`, so the id is

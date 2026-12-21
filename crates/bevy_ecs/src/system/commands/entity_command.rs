@@ -254,6 +254,14 @@ pub fn insert_pair<R: Component>(target: Entity, value: R) -> impl EntityCommand
     }
 }
 
+/// An [`EntityCommand`] that inserts `value` as the pair `(R, T)` whose target is `T`'s
+/// component entity.
+pub fn insert_pair_second<R: Component, T: Component>(value: T) -> impl EntityCommand {
+    move |mut entity: EntityWorldMut| {
+        entity.insert_pair_second::<R, T>(value);
+    }
+}
+
 /// An [`EntityCommand`] that removes the pair `(R, target)` from an entity.
 pub fn remove_pair<R: Component>(target: Entity) -> impl EntityCommand {
     move |mut entity: EntityWorldMut| {
