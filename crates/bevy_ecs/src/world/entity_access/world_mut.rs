@@ -2020,6 +2020,9 @@ impl<'w> EntityWorldMut<'w> {
 
         // Pairs that target the entity are unregistered by the cleanup pass, when the world
         // flushes.
+        self.world
+            .archetypes
+            .note_structural_change(&self.world.components, self.entity);
         if self.world.components.is_pair_target(self.entity) {
             despawn_target_pairs(self.world, self.entity);
         }

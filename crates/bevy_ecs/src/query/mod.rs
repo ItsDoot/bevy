@@ -17,6 +17,7 @@ mod pair;
 mod par_iter;
 mod source;
 mod state;
+mod traverse;
 mod world_query;
 
 pub use access::*;
@@ -35,8 +36,9 @@ pub use pair::{
     PairsIterMut, PairsState, WithPair, WithoutPair,
 };
 pub use par_iter::*;
-pub use source::{Singleton, SingletonTerm, Sourced, Src, SrcFetch, SrcState};
+pub use source::{Singleton, SingletonTerm, SourceFetch, Sourced, Src, SrcState};
 pub use state::*;
+pub use traverse::{SelfUp, Up, UpFetch, UpRelationship, UpState};
 pub use world_query::*;
 
 #[cfg(test)]

@@ -111,7 +111,7 @@ pub struct PairsState {
 }
 
 impl PairsState {
-    fn init<R: Component>(world: &mut World) -> Self {
+    pub(crate) fn init<R: Component>(world: &mut World) -> Self {
         let relationship = world.register_component::<R>();
         let wildcard = world.register_pair(relationship, WILDCARD.entity());
         Self {
@@ -120,7 +120,7 @@ impl PairsState {
         }
     }
 
-    fn get<R: Component>(components: &Components) -> Option<Self> {
+    pub(crate) fn get<R: Component>(components: &Components) -> Option<Self> {
         let relationship = components.component_id::<R>()?;
         let wildcard = components.relationship_wildcard(relationship)?;
         Some(Self {

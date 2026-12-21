@@ -21,6 +21,8 @@ use crate::{
 /// parameter `D` is the event type given in `On<E>`. This allows traversal to differ depending on event
 /// data.
 ///
+/// To read data from an ancestor in a query, use [`Up`](crate::query::Up) instead.
+///
 /// [specify the direction]: crate::event::PropagateEntityTrigger
 /// [event propagation]: crate::observer::On::propagate
 /// [observers]: crate::observer::Observer

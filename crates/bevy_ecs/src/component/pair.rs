@@ -183,6 +183,12 @@ pub(crate) struct PairIndex {
     on_despawn_target: HashMap<ComponentId, OnDespawnTarget>,
     /// Relationships whose entity has [`PairIsTag`].
     tag: HashSet<ComponentId>,
+    /// Relationships whose entity has [`Traversable`].
+    traversable: HashSet<ComponentId>,
+    /// The indices of the targets of pairs of traversable relationships, set when such a pair is
+    /// registered. A bit may stay set for an index whose target was despawned, like a bit of
+    /// `target_bits`.
+    traversable_target_bits: FixedBitSet,
 }
 
 /// Makes the relationship whose component entity it is inserted on exclusive: an entity has at
@@ -328,6 +334,95 @@ impl PairIsTag {
     }
 }
 
+/// Makes the relationship whose component entity it is inserted on traversable: query terms
+/// such as [`Up<D, Pair<R>>`](crate::query::Up) can follow its pairs from an entity to its
+/// targets, then to their targets, and so on.
+///
+/// A traversable relationship is declared acyclic: no entity may reach itself by following its
+/// pairs. This is not checked when pairs are inserted. Following a cycle panics.
+///
+/// Every pair of a traversable relationship must store the relationship or nothing, so the
+/// relationship must have a size, or have [`PairIsTag`].
+///
+/// While a traversable relationship has pairs, every structural change to one of their targets
+/// increments [`Archetypes::traversal_generation`](crate::archetype::Archetypes::traversal_generation),
+/// which tells traversal terms to resolve their sources again.
+///
+/// Insert this on `R`'s entity before any pair of `R` is registered.
+///
+/// # Panics
+///
+/// Inserting it panics if the entity is not a component entity, if it is a pair or a
+/// wildcard, if a pair of the relationship is already registered, or if the relationship is
+/// zero-sized and has no [`PairIsTag`]. Removing it panics while pairs of the relationship are
+/// registered.
+///
+/// ```
+/// # use bevy_ecs::{component::{PairIsTag, Traversable}, prelude::*, query::{Pair, Up}};
+/// #[derive(Component)]
+/// struct Under;
+///
+/// #[derive(Component)]
+/// struct Position(f32);
+///
+/// let mut world = World::new();
+/// let under = world.register_component::<Under>();
+/// world.entity_mut(under.entity()).insert((PairIsTag, Traversable));
+/// let root = world.spawn(Position(1.0)).id();
+/// let leaf = world.spawn_empty().insert_pair(root, Under).id();
+///
+/// let mut query = world.query::<(Entity, Up<&Position, Pair<Under>>)>();
+/// let (entity, position) = query.single(&world).unwrap();
+/// assert_eq!((entity, position.0, position.source()), (leaf, 1.0, root));
+/// ```
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[component(immutable, on_insert, on_remove, clone_behavior = Ignore)]
+#[cfg_attr(feature = "bevy_reflect", derive(Reflect), reflect(Component, Debug))]
+pub struct Traversable;
+
+impl Traversable {
+    fn on_insert(mut world: DeferredWorld, context: HookContext) {
+        let entity = context.entity;
+        let components = world.components();
+        let Some(id) = components.id_of(entity) else {
+            panic!(
+                "`Traversable` can only be inserted on a component entity, and {entity} is not one"
+            );
+        };
+        assert_not_paired(components, id, "Traversable");
+        let info = components.get_info(id).expect("registered");
+        assert!(
+            info.layout().size() > 0 || world.entity(entity).contains::<PairIsTag>(),
+            "{} is zero-sized and has no `PairIsTag`, so its pairs may store their target's component, which traversal does not support",
+            info.name()
+        );
+        world.commands().queue(move |world: &mut World| {
+            if world.get::<Traversable>(entity).is_none() {
+                return;
+            }
+            // A pair may have been registered by a command queued before this one.
+            assert_not_paired(world.components(), id, "Traversable");
+            world.components.pairs.traversable.insert(id);
+        });
+    }
+
+    fn on_remove(mut world: DeferredWorld, context: HookContext) {
+        let entity = context.entity;
+        world.commands().queue(move |world: &mut World| {
+            let Some(id) = world.components().id_of(entity) else {
+                // The relationship was unregistered with its pairs.
+                return;
+            };
+            if world.get::<Traversable>(entity).is_some() {
+                // Inserted again.
+                return;
+            }
+            assert_not_paired(world.components(), id, "Traversable");
+            world.components.pairs.traversable.remove(&id);
+        });
+    }
+}
+
 /// Panics if `relationship` is a pair or a wildcard, or if a pair of it is registered, so that
 /// the relationship trait `name` cannot be inserted on it or removed from it.
 fn assert_not_paired(components: &Components, relationship: ComponentId, name: &str) {
@@ -350,6 +445,7 @@ impl PairIndex {
         self.exclusive.remove(&id);
         self.on_despawn_target.remove(&id);
         self.tag.remove(&id);
+        self.traversable.remove(&id);
     }
 }
 
@@ -449,6 +545,12 @@ impl Components {
     #[inline]
     pub fn is_pair_tag(&self, relationship: ComponentId) -> bool {
         !self.pairs.tag.is_empty() && self.pairs.tag.contains(&relationship)
+    }
+
+    /// Returns `true` if the relationship `R` has [`Traversable`].
+    #[inline]
+    pub fn is_traversable(&self, relationship: ComponentId) -> bool {
+        !self.pairs.traversable.is_empty() && self.pairs.traversable.contains(&relationship)
     }
 
     /// Returns what the pair `id` stores, or `None` if `id` is not a pair.
@@ -599,6 +701,20 @@ impl Components {
             && self.pairs.targets.contains_key(&entity)
     }
 
+    /// Returns `true` if a registered pair of a [`Traversable`] relationship may target
+    /// `entity`. A structural change to such an entity can change what traversal terms resolve.
+    ///
+    /// This may return `true` for an entity that is only the target of pairs of other
+    /// relationships, if a target of a traversable relationship had its index before. It is a
+    /// bit test for an entity that is not a target.
+    #[inline]
+    pub(crate) fn is_traversable_target(&self, entity: Entity) -> bool {
+        self.pairs
+            .traversable_target_bits
+            .contains(entity.index().index() as usize)
+            && self.pairs.targets.contains_key(&entity)
+    }
+
     /// Removes the pair or wildcard `id` from the pair index, so that it is not found by its
     /// parts anymore.
     ///
@@ -640,6 +756,11 @@ impl Components {
                         index
                             .target_bits
                             .set(target.index().index() as usize, false);
+                        // Only the targets of traversable relationships grew this one.
+                        let bit = target.index().index() as usize;
+                        if bit < index.traversable_target_bits.len() {
+                            index.traversable_target_bits.set(bit, false);
+                        }
                     }
                 }
             }
@@ -698,6 +819,13 @@ impl ComponentsRegistrator<'_> {
         self.register_target_wildcard(target);
 
         let ty = self.derive_pair_type(relationship, target);
+        let traversable = self.is_traversable(relationship);
+        assert!(
+            !(traversable && ty == PairType::Target),
+            "the traversable relationship {} lost `PairIsTag`, so its pair with {} would store its target's component",
+            self.target_name(relationship.entity()),
+            self.target_name(target)
+        );
         let source = match ty {
             PairType::Relationship | PairType::Tag => relationship,
             // `derive_pair_type` checked that the target is a component.
@@ -730,6 +858,11 @@ impl ComponentsRegistrator<'_> {
         ] {
             // Both wildcards were registered above.
             record.unwrap().pairs.push(id);
+        }
+        if traversable {
+            index
+                .traversable_target_bits
+                .grow_and_insert(target.index().index() as usize);
         }
         id
     }

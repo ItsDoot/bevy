@@ -22,7 +22,8 @@ pub use map::ComponentMap;
 pub(crate) use map::{DenseComponentMap, ImmutableDenseComponentMap};
 pub(crate) use pair::PairPart;
 pub use pair::{
-    Any, ComponentKind, Exclusive, OnDespawnTarget, PairIsTag, PairOf, PairType, Wildcard,
+    Any, ComponentKind, Exclusive, OnDespawnTarget, PairIsTag, PairOf, PairType, Traversable,
+    Wildcard,
 };
 pub use register::*;
 pub use required::*;

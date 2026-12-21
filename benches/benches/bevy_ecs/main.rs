@@ -19,6 +19,7 @@ mod pairs;
 mod param;
 mod resources;
 mod scheduling;
+mod traversal;
 mod world;
 
 criterion_main!(
@@ -35,6 +36,7 @@ criterion_main!(
     pairs::benches,
     resources::benches,
     scheduling::benches,
+    traversal::benches,
     world::benches,
     param::benches,
 );

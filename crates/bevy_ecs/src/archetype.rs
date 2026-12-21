@@ -1192,6 +1192,8 @@ pub struct Archetypes {
     by_components: HashMap<ArchetypeComponents, ArchetypeId>,
     /// find all the archetypes that contain a component
     pub(crate) by_component: ComponentIndex,
+    /// See [`Archetypes::traversal_generation`].
+    traversal_generation: u32,
 }
 
 /// Where an id is in an [`Archetype`]: one record of a [`ComponentRecord`].
@@ -1228,6 +1230,7 @@ impl Archetypes {
             last_removal: ArchetypeGeneration::initial(),
             by_components: Default::default(),
             by_component: Default::default(),
+            traversal_generation: 0,
         };
         // SAFETY: Empty archetype has no components
         unsafe {
@@ -1259,6 +1262,27 @@ impl Archetypes {
     #[inline]
     pub fn last_removal(&self) -> ArchetypeGeneration {
         self.last_removal
+    }
+
+    /// Returns a counter that changes whenever an entity that may be the target of a pair of a
+    /// [`Traversable`](crate::component::Traversable) relationship changes archetype or is
+    /// despawned.
+    ///
+    /// Traversal terms such as [`Up<D, Pair<R>>`](crate::query::Up) cache, per table, the
+    /// ancestor they read from. Each ancestor is such a target, so the cache is valid while this
+    /// counter and [`Self::last_removal`] stay the same and no archetype is created.
+    #[inline]
+    pub fn traversal_generation(&self) -> u32 {
+        self.traversal_generation
+    }
+
+    /// Changes [`Self::traversal_generation`] if `entity` may be the target of a pair of a
+    /// traversable relationship. Call it when `entity` changes archetype or is despawned.
+    #[inline]
+    pub(crate) fn note_structural_change(&mut self, components: &Components, entity: Entity) {
+        if components.is_traversable_target(entity) {
+            self.traversal_generation = self.traversal_generation.wrapping_add(1);
+        }
     }
 
     /// Returns the live archetypes created at or after `generation`, in creation order.

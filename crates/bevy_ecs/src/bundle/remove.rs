@@ -188,6 +188,9 @@ impl<'w> BundleRemover<'w> {
         // SAFETY: We still have the cell, so this is unique, it doesn't conflict with other references, and we drop it shortly.
         // We will not use it to invalidate the bundle_info or archetype pointers.
         let world = unsafe { self.world.world_mut() };
+        world
+            .archetypes
+            .note_structural_change(&world.components, entity);
 
         let (needs_drop, pre_remove_result) = pre_remove(
             &mut world.storages.sparse_sets,

@@ -1,0 +1,39 @@
+error[E0599]: the method `collect` exists for struct `QueryIter<'_, '_, (bevy_ecs::entity::Entity, Up<&mut Position>), ()>`, but its trait bounds were not satisfied
+  --> tests/ui/query_up_mut_iterator_safety.rs:10:42
+   |
+10 |     let items: Vec<_> = query.iter_mut().collect();
+   |                                          ^^^^^^^ method cannot be called due to unsatisfied trait bounds
+   |
+   = note: the following trait bounds were not satisfied:
+           `(bevy_ecs::entity::Entity, Up<&mut Position>): IterQueryData`
+           which is required by `QueryIter<'_, '_, (bevy_ecs::entity::Entity, Up<&mut Position>), ()>: Iterator`
+           `QueryIter<'_, '_, (bevy_ecs::entity::Entity, Up<&mut Position>), ()>: Iterator`
+           which is required by `&mut QueryIter<'_, '_, (bevy_ecs::entity::Entity, Up<&mut Position>), ()>: Iterator`
+
+error[E0277]: the trait bound `&mut Position: ReadOnlyQueryData` is not satisfied
+  --> tests/ui/query_up_mut_iterator_safety.rs:15:30
+   |
+15 |     for (_, mut position) in query.iter_mut() {
+   |                              ^^^^^^^^^^^^^^^^ the trait `ReadOnlyQueryData` is not implemented for `&mut Position`
+   |
+   = help: the following other types implement trait `ReadOnlyQueryData`:
+             &Archetype
+             &T
+             &bevy_ecs::storage::Table
+             ()
+             (F,)
+             (F0, F1)
+             (F0, F1, F2)
+             (F0, F1, F2, F3)
+           and 52 others
+   = note: `ReadOnlyQueryData` is implemented for `&Position`, but not for `&mut Position`
+   = note: required for `Up<&mut Position>` to implement `IterQueryData`
+   = note: 1 redundant requirement hidden
+   = note: required for `(bevy_ecs::entity::Entity, Up<&mut Position>)` to implement `IterQueryData`
+   = note: required for `QueryIter<'_, '_, (bevy_ecs::entity::Entity, Up<&mut Position>), ()>` to implement `Iterator`
+   = note: required for `QueryIter<'_, '_, (bevy_ecs::entity::Entity, Up<&mut Position>), ()>` to implement `IntoIterator`
+
+error: aborting due to 2 previous errors
+
+Some errors have detailed explanations: E0277, E0599.
+For more information about an error, try `rustc --explain E0277`.

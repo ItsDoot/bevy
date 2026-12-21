@@ -43,6 +43,8 @@
 //! - A [`NestedQuery`](crate::query::NestedQuery) can read any entity, chosen per item.
 //! - `Src` puts the value in the item, from an entity fixed when the query is built, and makes
 //!   the query yield nothing when the source lacks it.
+//! - [`Up`](crate::query::Up) puts in the item the value of the nearest ancestor that has it,
+//!   chosen per entity by following a relationship.
 //!
 //! # Mutable access
 //!
@@ -86,7 +88,7 @@ use crate::{
     archetype::{Archetype, ArchetypeId},
     change_detection::Tick,
     component::{ComponentId, Components, DeleteLock, Mutable, IS_COMPONENT, IS_RESOURCE},
-    entity::Entity,
+    entity::{Entity, EntityLocation},
     query::{
         access_iter::EcsAccessType, Added, Changed, FilteredAccess, FilteredAccessSet, Has,
         IterQueryData, QueryData, QueryFilter, ReadOnlyQueryData, ReleaseStateQueryData,
@@ -124,8 +126,8 @@ pub struct Src<D>(PhantomData<D>);
 /// Derefs to the inner item.
 #[derive(Clone, Copy)]
 pub struct Sourced<I> {
-    source: Entity,
-    item: I,
+    pub(crate) source: Entity,
+    pub(crate) item: I,
 }
 
 impl<I> Sourced<I> {
@@ -187,15 +189,7 @@ impl<S> SrcState<S> {
         source: Option<Entity>,
         resource: bool,
     ) -> Self {
-        let mut terms = Vec::new();
-        D::init_match_terms(&mut inner, &mut terms);
-        assert!(
-            terms.is_empty(),
-            "`{}` holds wildcard match terms, which fixed-source terms do not support",
-            DebugName::type_name::<D>()
-        );
-        let mut access = FilteredAccess::default();
-        D::update_component_access(&inner, &mut access);
+        let mut access = nested_term_access::<D>(&mut inner, "fixed-source terms");
         if resource {
             access.and_with(IS_RESOURCE);
             access.and_with(IS_COMPONENT);
@@ -215,20 +209,221 @@ impl<S> SrcState<S> {
     }
 }
 
-/// The [`WorldQuery::Fetch`] of [`Src`] and [`Singleton`].
-#[doc(hidden)]
-pub struct SrcFetch<'w, D: WorldQuery> {
-    inner: D::Fetch<'w>,
-    /// The source and its row, if the source matches the inner term.
-    target: Option<(Entity, TableRow)>,
+/// Returns the access of the term `D`, run on another entity by a term of the kind `kind`.
+///
+/// # Panics
+///
+/// Panics if `D` holds wildcard match terms.
+pub(crate) fn nested_term_access<D: WorldQuery>(
+    state: &mut D::State,
+    kind: &str,
+) -> FilteredAccess {
+    let mut terms = Vec::new();
+    D::init_match_terms(state, &mut terms);
+    assert!(
+        terms.is_empty(),
+        "`{}` holds wildcard match terms, which {kind} do not support",
+        DebugName::type_name::<D>()
+    );
+    let mut access = FilteredAccess::default();
+    D::update_component_access(state, &mut access);
+    access
 }
 
-impl<D: WorldQuery> Clone for SrcFetch<'_, D> {
+/// Runs the query data or filter `D` on one entity other than the current one: the *source*.
+///
+/// This is the [`WorldQuery::Fetch`] of [`Src`] and [`Singleton`], whose source is fixed, and the
+/// part of the fetch of the traversal terms [`Up`](crate::query::Up) and
+/// [`SelfUp`](crate::query::SelfUp) that reads from the ancestor they found.
+#[doc(hidden)]
+pub struct SourceFetch<'w, D: WorldQuery> {
+    world: UnsafeWorldCell<'w>,
+    pub(crate) inner: D::Fetch<'w>,
+    /// The source and its row, if the source matches the inner term.
+    target: Option<(Entity, TableRow)>,
+    /// The archetype `inner` was last set to with [`WorldQuery::set_archetype`].
+    archetype: Option<ArchetypeId>,
+    /// The entity whose walk up a relationship found `target`, if `target` was found that way.
+    /// Traversal terms use it to skip the walk for the next sibling.
+    pub(crate) walked_from: Option<Entity>,
+}
+
+impl<D: WorldQuery> Clone for SourceFetch<'_, D> {
     fn clone(&self) -> Self {
         Self {
+            world: self.world,
             inner: self.inner.clone(),
             target: self.target,
+            archetype: self.archetype,
+            walked_from: self.walked_from,
         }
+    }
+}
+
+impl<'w, D: WorldQuery> SourceFetch<'w, D> {
+    /// Creates a fetch that points at no source.
+    ///
+    /// # Safety
+    ///
+    /// As [`WorldQuery::init_fetch`] for `D`, with the access of `D` registered as nested access.
+    #[inline]
+    pub(crate) unsafe fn new(
+        world: UnsafeWorldCell<'w>,
+        state: &D::State,
+        last_run: Tick,
+        this_run: Tick,
+    ) -> Self {
+        Self {
+            world,
+            // SAFETY: Upheld by the caller.
+            inner: unsafe { D::init_fetch(world, state, last_run, this_run) },
+            target: None,
+            archetype: None,
+            walked_from: None,
+        }
+    }
+
+    pub(crate) fn shrink<'wshort>(self) -> SourceFetch<'wshort, D>
+    where
+        'w: 'wshort,
+    {
+        SourceFetch {
+            world: self.world,
+            inner: D::shrink_fetch(self.inner),
+            target: self.target,
+            archetype: self.archetype,
+            walked_from: self.walked_from,
+        }
+    }
+
+    /// The world the fetch reads from.
+    #[inline]
+    pub(crate) fn world(&self) -> UnsafeWorldCell<'w> {
+        self.world
+    }
+
+    /// The source, if the fetch points at one.
+    #[inline]
+    pub(crate) fn source(&self) -> Option<Entity> {
+        self.target.map(|(source, _)| source)
+    }
+
+    /// Points at no source.
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.target = None;
+        self.walked_from = None;
+    }
+
+    /// Forgets the archetype the inner fetch was set to, after the caller set it to another
+    /// storage itself.
+    #[inline]
+    pub(crate) fn forget_archetype(&mut self) {
+        self.clear();
+        self.archetype = None;
+    }
+
+    /// Points at `entity` if it is spawned and its archetype matches `D`. Returns whether it
+    /// does; if not, the fetch points at no source.
+    ///
+    /// # Safety
+    ///
+    /// - `state` must be the state the fetch was created with, from the world of the fetch.
+    /// - Reading `D` on `entity`, when it matches, must be covered by the nested access.
+    #[inline]
+    pub(crate) unsafe fn point_at(&mut self, state: &D::State, entity: Entity) -> bool {
+        let Ok(location) = self.world.entities().get_spawned(entity) else {
+            self.clear();
+            return false;
+        };
+        let archetype: &'w Archetype = &self.world.archetypes()[location.archetype_id];
+        // SAFETY: Upheld by the caller.
+        unsafe { self.point_at_location(state, entity, location, archetype) }
+    }
+
+    /// Points at `entity`, at `location` in `archetype`, if `archetype` matches `D`. Returns
+    /// whether it does; if not, the fetch points at no source.
+    ///
+    /// # Safety
+    ///
+    /// - As [`Self::point_at`].
+    /// - `location` must be the location of the spawned `entity`, and `archetype` its archetype.
+    #[inline]
+    pub(crate) unsafe fn point_at_location(
+        &mut self,
+        state: &D::State,
+        entity: Entity,
+        location: EntityLocation,
+        archetype: &'w Archetype,
+    ) -> bool {
+        self.walked_from = None;
+        if !D::matches_component_set(state, &|id| archetype.matches_id(id)) {
+            self.target = None;
+            return false;
+        }
+        // No structural change happens while a fetch is alive, so the inner fetch is still set
+        // to the archetype and table if the id is the same.
+        if self.archetype != Some(location.archetype_id) {
+            // SAFETY: Only the table's metadata and columns registered in the nested access are
+            // read.
+            let table: &'w Table = unsafe { &self.world.storages().tables[location.table_id] };
+            // SAFETY:
+            // - The archetype and table are the source's, from the world `state` was created in.
+            // - `D` matches the archetype.
+            // - `state` is the state `inner` was initialized with.
+            unsafe {
+                D::set_archetype(
+                    &mut self.inner,
+                    state,
+                    location.archetype_id,
+                    archetype,
+                    location.table_id,
+                    table,
+                );
+            }
+            self.archetype = Some(location.archetype_id);
+        }
+        self.target = Some((entity, location.table_row));
+        true
+    }
+
+    /// Fetches `D` from the source.
+    ///
+    /// # Safety
+    ///
+    /// - `state` must be the state the fetch was created with.
+    /// - The caller must have the access to the source that `D` reads, and if `D` is not
+    ///   read-only, no other item of `D` for the source may be alive.
+    #[inline(always)]
+    pub(crate) unsafe fn fetch<'s>(
+        &mut self,
+        state: &'s D::State,
+    ) -> Option<Sourced<D::Item<'w, 's>>>
+    where
+        D: QueryData,
+    {
+        let (source, row) = self.target?;
+        // SAFETY: `point_at_location` set the inner fetch to the source's archetype and table,
+        // and `source` and `row` are in them. The rest is upheld by the caller.
+        unsafe { D::fetch(state, &mut self.inner, source, row) }
+            .map(|item| Sourced { source, item })
+    }
+
+    /// Runs the filter `D` on the source. Returns `false` if there is none.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::fetch`].
+    #[inline(always)]
+    pub(crate) unsafe fn filter_fetch(&mut self, state: &D::State) -> bool
+    where
+        D: QueryFilter,
+    {
+        let Some((source, row)) = self.target else {
+            return false;
+        };
+        // SAFETY: As in `fetch`.
+        unsafe { D::filter_fetch(state, &mut self.inner, source, row) }
     }
 }
 
@@ -240,14 +435,11 @@ impl<D: WorldQuery> Clone for SrcFetch<'_, D> {
 //   archetype, so the `With` filters of `D` in the nested access are sound.
 // - `matches_component_set` always returns `true` and no filters are added.
 unsafe impl<D: WorldQuery> WorldQuery for Src<D> {
-    type Fetch<'w> = SrcFetch<'w, D>;
+    type Fetch<'w> = SourceFetch<'w, D>;
     type State = SrcState<D::State>;
 
     fn shrink_fetch<'wlong: 'wshort, 'wshort>(fetch: Self::Fetch<'wlong>) -> Self::Fetch<'wshort> {
-        SrcFetch {
-            inner: D::shrink_fetch(fetch.inner),
-            target: fetch.target,
-        }
+        fetch.shrink()
     }
 
     #[inline]
@@ -259,11 +451,7 @@ unsafe impl<D: WorldQuery> WorldQuery for Src<D> {
     ) -> Self::Fetch<'w> {
         // SAFETY: The invariants are upheld by the caller. The access of `D` is part of the
         // nested access.
-        let inner = unsafe { D::init_fetch(world, &state.inner, last_run, this_run) };
-        let mut fetch = SrcFetch {
-            inner,
-            target: None,
-        };
+        let mut fetch = unsafe { SourceFetch::new(world, &state.inner, last_run, this_run) };
         let Some(source) = state.source else {
             return fetch;
         };
@@ -274,26 +462,9 @@ unsafe impl<D: WorldQuery> WorldQuery for Src<D> {
         if state.resource && !archetype.contains(IS_RESOURCE) {
             return fetch;
         }
-        if !D::matches_component_set(&state.inner, &|id| archetype.matches_id(id)) {
-            return fetch;
-        }
-        // SAFETY: Only the table's metadata and columns registered in the nested access are read.
-        let table: &'w Table = unsafe { &world.storages().tables[location.table_id] };
-        // SAFETY:
-        // - The archetype and table are the source's, from the world `state` was created in.
-        // - `D` matches the archetype.
-        // - `state.inner` is the state `fetch.inner` was initialized with.
-        unsafe {
-            D::set_archetype(
-                &mut fetch.inner,
-                &state.inner,
-                location.archetype_id,
-                archetype,
-                location.table_id,
-                table,
-            );
-        }
-        fetch.target = Some((source, location.table_row));
+        // SAFETY: `location` is the source's, and the access of `D` is part of the nested
+        // access.
+        unsafe { fetch.point_at_location(&state.inner, source, location, archetype) };
         fetch
     }
 
@@ -399,15 +570,12 @@ unsafe impl<D: SingleEntityQueryData<ReadOnly: SingleEntityQueryData>> QueryData
         _entity: Entity,
         _table_row: TableRow,
     ) -> Option<Self::Item<'w, 's>> {
-        let (source, row) = fetch.target?;
         // SAFETY:
-        // - `init_fetch` called `set_archetype` on the inner fetch with the source's archetype
-        //   and table, and `source` and `row` are in them.
+        // - `init_fetch` pointed the fetch at the source.
         // - The access of `D` is registered in `init_nested_access`.
         // - If `D` is not read-only, then `Self` is not `IterQueryData`, so no other item of
         //   this query is alive.
-        unsafe { D::fetch(&state.inner, &mut fetch.inner, source, row) }
-            .map(|item| Sourced { source, item })
+        unsafe { fetch.fetch(&state.inner) }
     }
 
     fn iter_access(_state: &Self::State) -> impl Iterator<Item = EcsAccessType<'_>> {
@@ -453,12 +621,9 @@ unsafe impl<F: QueryFilter> QueryFilter for Src<F> {
         _entity: Entity,
         _table_row: TableRow,
     ) -> bool {
-        let Some((source, row)) = fetch.target else {
-            return false;
-        };
-        // SAFETY: `init_fetch` called `set_archetype` on the inner fetch with the source's
-        // archetype and table, and `source` and `row` are in them.
-        unsafe { F::filter_fetch(&state.inner, &mut fetch.inner, source, row) }
+        // SAFETY: `init_fetch` pointed the fetch at the source, and the access of `F` is
+        // registered in `init_nested_access`.
+        unsafe { fetch.filter_fetch(&state.inner) }
     }
 }
 
@@ -538,7 +703,7 @@ impl<D: SingletonTerm> Singleton<D> {
 // from the source only if it has both: it has `IsComponent` because it is the entity of a
 // component id, and `IsResource` is checked.
 unsafe impl<D: SingletonTerm> WorldQuery for Singleton<D> {
-    type Fetch<'w> = SrcFetch<'w, D>;
+    type Fetch<'w> = SourceFetch<'w, D>;
     type State = SrcState<D::State>;
 
     fn shrink_fetch<'wlong: 'wshort, 'wshort>(fetch: Self::Fetch<'wlong>) -> Self::Fetch<'wshort> {
