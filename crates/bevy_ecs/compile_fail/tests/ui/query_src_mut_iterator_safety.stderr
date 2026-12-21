@@ -1,0 +1,39 @@
+error[E0599]: the method `collect` exists for struct `QueryIter<'_, '_, (&Position, Src<&mut TimeOfDay>), ()>`, but its trait bounds were not satisfied
+  --> tests/ui/query_src_mut_iterator_safety.rs:12:42
+   |
+12 |     let items: Vec<_> = query.iter_mut().collect();
+   |                                          ^^^^^^^ method cannot be called due to unsatisfied trait bounds
+   |
+   = note: the following trait bounds were not satisfied:
+           `(&Position, Src<&mut TimeOfDay>): IterQueryData`
+           which is required by `QueryIter<'_, '_, (&Position, Src<&mut TimeOfDay>), ()>: Iterator`
+           `QueryIter<'_, '_, (&Position, Src<&mut TimeOfDay>), ()>: Iterator`
+           which is required by `&mut QueryIter<'_, '_, (&Position, Src<&mut TimeOfDay>), ()>: Iterator`
+
+error[E0277]: the trait bound `&mut TimeOfDay: ReadOnlyQueryData` is not satisfied
+  --> tests/ui/query_src_mut_iterator_safety.rs:17:26
+   |
+17 |     for (_, mut time) in query.iter_mut() {
+   |                          ^^^^^^^^^^^^^^^^ the trait `ReadOnlyQueryData` is not implemented for `&mut TimeOfDay`
+   |
+   = help: the following other types implement trait `ReadOnlyQueryData`:
+             &Archetype
+             &T
+             &bevy_ecs::storage::Table
+             ()
+             (F,)
+             (F0, F1)
+             (F0, F1, F2)
+             (F0, F1, F2, F3)
+           and 50 others
+   = note: `ReadOnlyQueryData` is implemented for `&TimeOfDay`, but not for `&mut TimeOfDay`
+   = note: required for `Src<&mut TimeOfDay>` to implement `IterQueryData`
+   = note: 1 redundant requirement hidden
+   = note: required for `(&Position, Src<&mut TimeOfDay>)` to implement `IterQueryData`
+   = note: required for `QueryIter<'_, '_, (&Position, Src<&mut TimeOfDay>), ()>` to implement `Iterator`
+   = note: required for `QueryIter<'_, '_, (&Position, Src<&mut TimeOfDay>), ()>` to implement `IntoIterator`
+
+error: aborting due to 2 previous errors
+
+Some errors have detailed explanations: E0277, E0599.
+For more information about an error, try `rustc --explain E0277`.

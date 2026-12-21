@@ -43,6 +43,7 @@ pub struct QueryBuilder<'w, D: QueryData = (), F: QueryFilter = ()> {
     or: bool,
     first: bool,
     match_terms: Vec<MatchTerm>,
+    sources: Vec<Entity>,
     _marker: PhantomData<(D, F)>,
 }
 
@@ -71,6 +72,7 @@ impl<'w, D: QueryData, F: QueryFilter> QueryBuilder<'w, D, F> {
             or: false,
             first: false,
             match_terms: Vec::new(),
+            sources: Vec::new(),
             _marker: PhantomData,
         }
     }
@@ -276,6 +278,39 @@ impl<'w, D: QueryData, F: QueryFilter> QueryBuilder<'w, D, F> {
     /// [`match_id`](Self::match_id), in call order.
     pub fn match_terms(&self) -> &[MatchTerm] {
         &self.match_terms
+    }
+
+    /// Gives the next fixed-source term of `D` and `F`, such as [`Src`](crate::query::Src), the
+    /// entity it reads from. Terms take their sources in order: those of `D`, then those of `F`.
+    ///
+    /// ```
+    /// # use bevy_ecs::{prelude::*, query::Src};
+    /// # #[derive(Component)]
+    /// # struct Position(f32);
+    /// # #[derive(Component)]
+    /// # struct TimeOfDay(u8);
+    /// let mut world = World::new();
+    /// let game = world.spawn(TimeOfDay(6)).id();
+    /// world.spawn(Position(0.0));
+    ///
+    /// let mut query = QueryBuilder::<(&Position, Src<&TimeOfDay>)>::new(&mut world)
+    ///     .source(game)
+    ///     .build();
+    /// let (_, time) = query.single(&world).unwrap();
+    /// assert_eq!(time.0, 6);
+    /// assert_eq!(time.source(), game);
+    /// ```
+    ///
+    /// [`build`](Self::build) panics if the number of sources differs from the number of
+    /// fixed-source terms.
+    pub fn source(&mut self, entity: Entity) -> &mut Self {
+        self.sources.push(entity);
+        self
+    }
+
+    /// The entities given to [`source`](Self::source), in call order.
+    pub fn sources(&self) -> &[Entity] {
+        &self.sources
     }
 
     /// Takes a function over mutable access to a [`QueryBuilder`], calls that function

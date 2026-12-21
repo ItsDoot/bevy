@@ -192,6 +192,15 @@ pub(crate) fn world_query_impl(
                 #(<#field_types>::init_match_terms(&mut _state.#field_aliases, _terms);)*
             }
 
+            fn init_sources(_state: &mut Self::State, _sources: &mut &[#path::entity::Entity]) {
+                #(<#field_types>::init_sources(&mut _state.#field_aliases, _sources);)*
+            }
+
+            #[inline]
+            fn matches_nothing(_fetch: &<Self as #path::query::WorldQuery>::Fetch<'_>) -> bool {
+                false #(|| <#field_types>::matches_nothing(&_fetch.#field_aliases))*
+            }
+
             /// SAFETY: we call `set_match` for each member, after `set_archetype` was called for each
             #[inline]
             unsafe fn set_match<'__w>(

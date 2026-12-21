@@ -3125,12 +3125,19 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
     ) -> Self {
         let fetch = D::init_fetch(world, &query_state.fetch_state, last_run, this_run);
         let filter = F::init_fetch(world, &query_state.filter_state, last_run, this_run);
+        // A fixed-source term whose source doesn't match fails for every archetype.
+        let storage_ids: &'s [StorageId] =
+            if D::matches_nothing(&fetch) || F::matches_nothing(&filter) {
+                &[]
+            } else {
+                &query_state.matched_storage_ids
+            };
         QueryIterationCursor {
             fetch,
             filter,
             table_entities: &[],
             archetype_entities: &[],
-            storage_id_iter: query_state.matched_storage_ids.iter(),
+            storage_id_iter: storage_ids.iter(),
             is_dense: query_state.is_dense,
             current_len: 0,
             current_row: 0,
@@ -3502,16 +3509,25 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryMatchIter<'w, 's, D, F> {
             !query_state.is_dense || query_state.matches.is_empty(),
             "queries with match terms are not dense"
         );
+        // SAFETY: The invariants are upheld by the caller.
+        let fetch = unsafe { D::init_fetch(world, &query_state.fetch_state, last_run, this_run) };
+        // SAFETY: The invariants are upheld by the caller.
+        let filter = unsafe { F::init_fetch(world, &query_state.filter_state, last_run, this_run) };
+        // A fixed-source term whose source doesn't match fails for every archetype.
+        let storage_ids: &'s [StorageId] =
+            if D::matches_nothing(&fetch) || F::matches_nothing(&filter) {
+                &[]
+            } else {
+                &query_state.matched_storage_ids
+            };
         QueryMatchIter {
             // SAFETY: We only access table data that has been registered in `query_state`.
             tables: unsafe { &world.storages().tables },
             archetypes: world.archetypes(),
             query_state,
-            storage_id_iter: query_state.matched_storage_ids.iter(),
-            // SAFETY: The invariants are upheld by the caller.
-            fetch: unsafe { D::init_fetch(world, &query_state.fetch_state, last_run, this_run) },
-            // SAFETY: The invariants are upheld by the caller.
-            filter: unsafe { F::init_fetch(world, &query_state.filter_state, last_run, this_run) },
+            storage_id_iter: storage_ids.iter(),
+            fetch,
+            filter,
             table_entities: &[],
             archetype_entities: &[],
             rows: 0..0,

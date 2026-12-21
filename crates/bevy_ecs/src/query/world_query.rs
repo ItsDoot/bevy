@@ -2,6 +2,7 @@ use crate::{
     archetype::{Archetype, ArchetypeId},
     change_detection::Tick,
     component::{ComponentId, Components},
+    entity::Entity,
     query::{FilteredAccess, FilteredAccessSet, MatchTerm, MatchedId},
     storage::{Table, TableId},
     world::{unsafe_world_cell::UnsafeWorldCell, World},
@@ -199,6 +200,40 @@ pub unsafe trait WorldQuery {
         _matched: &[MatchedId],
     ) {
     }
+
+    /// Gives the fixed-source terms of this query their source entities, in term order: each
+    /// such term, like [`Src`](crate::query::Src), takes the entity at the front of `sources`
+    /// and advances the slice.
+    ///
+    /// A query made of other queries forwards this to each of them in order. The default takes
+    /// nothing.
+    ///
+    /// The [`QueryState`](crate::query::QueryState) calls this once, after [`init_state`] or
+    /// [`get_state`] and before [`init_match_terms`], for the data and then the filter, with the
+    /// entities given to [`QueryBuilder::source`](crate::query::QueryBuilder::source). It panics
+    /// if any are left over.
+    ///
+    /// [`init_state`]: Self::init_state
+    /// [`get_state`]: Self::get_state
+    /// [`init_match_terms`]: Self::init_match_terms
+    fn init_sources(_state: &mut Self::State, _sources: &mut &[Entity]) {}
+
+    /// Returns `true` if no entity can match this query with this `fetch`, whatever the
+    /// archetype: every [`QueryData::fetch`] would return `None` and every
+    /// [`QueryFilter::filter_fetch`] would return `false`.
+    ///
+    /// Iterators call this once, after [`init_fetch`], and skip every archetype if it returns
+    /// `true`. A [`Src`](crate::query::Src) term whose source lacks its data returns `true`.
+    /// A tuple returns `true` if any element does. Returning `false` is always correct, and is
+    /// the default.
+    ///
+    /// [`QueryData::fetch`]: crate::query::QueryData::fetch
+    /// [`QueryFilter::filter_fetch`]: crate::query::QueryFilter::filter_fetch
+    /// [`init_fetch`]: Self::init_fetch
+    #[inline]
+    fn matches_nothing(_fetch: &Self::Fetch<'_>) -> bool {
+        false
+    }
 }
 
 macro_rules! impl_tuple_world_query {
@@ -317,6 +352,17 @@ macro_rules! impl_tuple_world_query {
                 let ($($state,)*) = state;
                 // SAFETY: The invariants are upheld by the caller.
                 $(unsafe { $name::set_match($name, $state, _matched); })*
+            }
+
+            fn init_sources(state: &mut Self::State, _sources: &mut &[Entity]) {
+                let ($($name,)*) = state;
+                $($name::init_sources($name, _sources);)*
+            }
+
+            #[inline]
+            fn matches_nothing(fetch: &Self::Fetch<'_>) -> bool {
+                let ($($name,)*) = fetch;
+                false $(|| $name::matches_nothing($name))*
             }
         }
     };

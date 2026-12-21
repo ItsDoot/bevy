@@ -15,6 +15,7 @@ mod iter;
 mod match_term;
 mod pair;
 mod par_iter;
+mod source;
 mod state;
 mod world_query;
 
@@ -34,6 +35,7 @@ pub use pair::{
     PairsIterMut, PairsState, WithPair, WithoutPair,
 };
 pub use par_iter::*;
+pub use source::{Singleton, SingletonTerm, Sourced, Src, SrcFetch, SrcState};
 pub use state::*;
 pub use world_query::*;
 

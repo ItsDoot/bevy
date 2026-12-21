@@ -245,7 +245,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         let filter_state = F::init_state(world);
         // SAFETY: Caller ensures `init_access` is called
         let mut state =
-            unsafe { Self::from_states_uninitialized(world, fetch_state, filter_state) };
+            unsafe { Self::from_states_uninitialized(world, fetch_state, filter_state, &[]) };
         state.update_archetypes(world);
         state
     }
@@ -284,7 +284,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         let filter_state = F::get_state(world.components())?;
         // SAFETY: We immediately call `init_access`
         let mut state =
-            unsafe { Self::from_states_uninitialized(world, fetch_state, filter_state) };
+            unsafe { Self::from_states_uninitialized(world, fetch_state, filter_state, &[]) };
         state.assert_no_conflicts_with_nested_queries(world.into());
         state.update_archetypes(world);
         Some(state)
@@ -305,7 +305,9 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         world: &World,
         mut fetch_state: <D as WorldQuery>::State,
         mut filter_state: <F as WorldQuery>::State,
+        sources: &[Entity],
     ) -> Self {
+        Self::init_sources(&mut fetch_state, &mut filter_state, sources);
         let matches =
             Self::init_match_terms(world, &mut fetch_state, &mut filter_state, Vec::new());
         let mut component_access = FilteredAccess::default();
@@ -358,6 +360,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     pub fn from_builder(builder: &mut QueryBuilder<D, F>) -> Self {
         let mut fetch_state = D::init_state(builder.world_mut());
         let mut filter_state = F::init_state(builder.world_mut());
+        Self::init_sources(&mut fetch_state, &mut filter_state, builder.sources());
         let matches = Self::init_match_terms(
             builder.world(),
             &mut fetch_state,
@@ -406,6 +409,23 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         state.assert_no_conflicts_with_nested_queries(builder.world().into());
         state.update_archetypes(builder.world());
         state
+    }
+
+    /// Gives the fixed-source terms of `D`, then `F`, their `sources`, in order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a term has no source left, or if sources are left over.
+    fn init_sources(fetch_state: &mut D::State, filter_state: &mut F::State, sources: &[Entity]) {
+        let mut rest = sources;
+        D::init_sources(fetch_state, &mut rest);
+        F::init_sources(filter_state, &mut rest);
+        assert!(
+            rest.is_empty(),
+            "the builder gave {} sources and the query has {} `Src` terms",
+            sources.len(),
+            sources.len() - rest.len()
+        );
     }
 
     /// Collects the match terms of `D`, then `F`, then the builder's `extra` terms.
@@ -978,6 +998,8 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         let mut component_access = FilteredAccess::default();
         let mut fetch_state = NewD::get_state(world.components()).expect("Could not create fetch_state, Please initialize all referenced components before transmuting.");
         let mut filter_state = NewF::get_state(world.components()).expect("Could not create filter_state, Please initialize all referenced components before transmuting.");
+        // A fixed-source term panics here: it has no source.
+        QueryState::<NewD, NewF>::init_sources(&mut fetch_state, &mut filter_state, &[]);
         self.assert_no_match_terms::<NewD, NewF>(&mut fetch_state, &mut filter_state);
 
         let mut self_access = self.component_access.clone();
@@ -1103,6 +1125,8 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             .expect("Could not create fetch_state, Please initialize all referenced components before transmuting.");
         let mut new_filter_state = NewF::get_state(world.components())
             .expect("Could not create filter_state, Please initialize all referenced components before transmuting.");
+        // A fixed-source term panics here: it has no source.
+        QueryState::<NewD, NewF>::init_sources(&mut new_fetch_state, &mut new_filter_state, &[]);
         self.assert_no_match_terms::<NewD, NewF>(&mut new_fetch_state, &mut new_filter_state);
         assert!(
             other.matches.is_empty(),
@@ -1943,6 +1967,16 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         use arrayvec::ArrayVec;
 
         self.validate_not_stale(world.archetypes());
+        {
+            // A fixed-source term whose source doesn't match fails for every archetype.
+            // SAFETY: The caller ensures `world` has the access of this state.
+            let fetch = unsafe { D::init_fetch(world, &self.fetch_state, last_run, this_run) };
+            // SAFETY: The caller ensures `world` has the access of this state.
+            let filter = unsafe { F::init_fetch(world, &self.filter_state, last_run, this_run) };
+            if D::matches_nothing(&fetch) || F::matches_nothing(&filter) {
+                return;
+            }
+        }
         bevy_tasks::ComputeTaskPool::get().scope(|scope| {
             // SAFETY: We only access table data that has been registered in `self.component_access`.
             let tables = unsafe { &world.storages().tables };

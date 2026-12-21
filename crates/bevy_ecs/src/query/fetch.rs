@@ -3819,6 +3819,10 @@ unsafe impl<T: WorldQuery> WorldQuery for Option<T> {
         }
     }
 
+    fn init_sources(state: &mut Self::State, sources: &mut &[Entity]) {
+        T::init_sources(state, sources);
+    }
+
     #[inline]
     unsafe fn set_match<'w>(
         fetch: &mut Self::Fetch<'w>,
@@ -4383,6 +4387,10 @@ macro_rules! impl_anytuple_fetch {
 
             fn init_match_terms(state: &mut Self::State, terms: &mut Vec<MatchTerm>) {
                 <($(Option<$name>,)*)>::init_match_terms(state, terms);
+            }
+
+            fn init_sources(state: &mut Self::State, sources: &mut &[Entity]) {
+                <($(Option<$name>,)*)>::init_sources(state, sources);
             }
 
             #[inline]

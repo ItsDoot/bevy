@@ -11,6 +11,7 @@ mod components;
 mod empty_archetypes;
 mod entity_cloning;
 mod events;
+mod fixed_source;
 mod fragmentation;
 mod iteration;
 mod observers;
@@ -27,6 +28,7 @@ criterion_main!(
     empty_archetypes::benches,
     entity_cloning::benches,
     events::benches,
+    fixed_source::benches,
     iteration::benches,
     fragmentation::benches,
     observers::benches,

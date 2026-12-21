@@ -572,6 +572,11 @@ macro_rules! impl_or_query_filter {
                 }
             }
 
+            fn init_sources(state: &mut Self::State, sources: &mut &[Entity]) {
+                let ($($filter,)*) = state;
+                $($filter::init_sources($filter, sources);)*
+            }
+
             #[inline]
             unsafe fn set_match<'w>(
                 fetch: &mut Self::Fetch<'w>,
