@@ -247,6 +247,27 @@ pub fn remove_by_id(component_id: ComponentId) -> impl EntityCommand {
     }
 }
 
+/// An [`EntityCommand`] that inserts `value` as the pair `(R, target)`.
+pub fn insert_pair<R: Component>(target: Entity, value: R) -> impl EntityCommand {
+    move |mut entity: EntityWorldMut| {
+        entity.insert_pair(target, value);
+    }
+}
+
+/// An [`EntityCommand`] that removes the pair `(R, target)` from an entity.
+pub fn remove_pair<R: Component>(target: Entity) -> impl EntityCommand {
+    move |mut entity: EntityWorldMut| {
+        entity.remove_pair::<R>(target);
+    }
+}
+
+/// An [`EntityCommand`] that removes every pair of `R` from an entity.
+pub fn remove_pairs<R: Component>() -> impl EntityCommand {
+    move |mut entity: EntityWorldMut| {
+        entity.remove_pairs::<R>();
+    }
+}
+
 /// An [`EntityCommand`] that removes all components from an entity.
 #[track_caller]
 pub fn clear() -> impl EntityCommand {

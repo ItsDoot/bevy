@@ -130,6 +130,20 @@ impl<'w> EntityRef<'w> {
         unsafe { self.cell.get::<T>() }
     }
 
+    /// Gets the value of the pair `(R, target)` on the current entity.
+    /// Returns `None` if the entity does not have the pair.
+    #[inline]
+    pub fn get_pair<R: Component>(&self, target: Entity) -> Option<&'w R> {
+        // SAFETY: We have read-only access to all components of this entity.
+        unsafe { self.cell.get_pair::<R>(target) }
+    }
+
+    /// Iterates over the targets and values of the current entity's pairs of `R`.
+    pub fn pairs<R: Component>(&self) -> impl Iterator<Item = (Entity, &'w R)> + use<'w, R> {
+        // SAFETY: We have read-only access to all components of this entity.
+        unsafe { self.cell.pairs::<R>() }
+    }
+
     /// Gets access to the component of type `T` for the current entity,
     /// including change detection information as a [`Ref`].
     ///

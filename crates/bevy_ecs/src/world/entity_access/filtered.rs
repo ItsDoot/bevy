@@ -199,7 +199,7 @@ impl<'w, 's> FilteredEntityRef<'w, 's> {
     #[inline]
     pub fn get_change_ticks_by_id(&self, component_id: ComponentId) -> Option<ComponentTicks> {
         self.access
-            .has_read(component_id)
+            .has_read(self.entity.world().components().access_id(component_id))
             // SAFETY: We have read access
             .then(|| unsafe { self.entity.get_change_ticks_by_id(component_id) })
             .flatten()
@@ -216,7 +216,7 @@ impl<'w, 's> FilteredEntityRef<'w, 's> {
     #[inline]
     pub fn get_by_id(&self, component_id: ComponentId) -> Option<Ptr<'w>> {
         self.access
-            .has_read(component_id)
+            .has_read(self.entity.world().components().access_id(component_id))
             // SAFETY: We have read access
             .then(|| unsafe { self.entity.get_by_id(component_id) })
             .flatten()
@@ -231,7 +231,7 @@ impl<'w, 's> FilteredEntityRef<'w, 's> {
     #[inline]
     pub fn related_by_id(&self, component_id: ComponentId) -> Option<Entity> {
         self.access
-            .has_read(component_id)
+            .has_read(self.entity.world().components().access_id(component_id))
             // SAFETY: We have read access
             .then(|| unsafe { self.entity.related_by_id(component_id) })
             .flatten()
@@ -251,7 +251,7 @@ impl<'w, 's> FilteredEntityRef<'w, 's> {
         component_id: ComponentId,
     ) -> Option<impl Iterator<Item = Entity> + use<'w>> {
         self.access
-            .has_read(component_id)
+            .has_read(self.entity.world().components().access_id(component_id))
             // SAFETY: We have read access
             .then(|| unsafe { self.entity.relationship_sources_by_id(component_id) })
             .flatten()
@@ -675,7 +675,7 @@ impl<'w, 's> FilteredEntityMut<'w, 's> {
     #[inline]
     pub fn into_mut_by_id(self, component_id: ComponentId) -> Option<MutUntyped<'w>> {
         self.access
-            .has_write(component_id)
+            .has_write(self.entity.world().components().access_id(component_id))
             // SAFETY: We check above that we have permission to access the component mutably and
             // we consume this instance, so no more references can be created (so it's impossible to
             // alias this component).
@@ -780,7 +780,7 @@ impl<'w, 's> FilteredEntityMut<'w, 's> {
         component_id: ComponentId,
     ) -> Option<MutUntyped<'_>> {
         self.access
-            .has_write(component_id)
+            .has_write(self.entity.world().components().access_id(component_id))
             // SAFETY: We have permission to access the component mutable
             // and we promise to not create other references to the same component
             .then(|| unsafe { self.entity.get_mut_by_id(component_id).ok() })

@@ -14,6 +14,7 @@ mod events;
 mod fragmentation;
 mod iteration;
 mod observers;
+mod pairs;
 mod param;
 mod resources;
 mod scheduling;
@@ -29,6 +30,7 @@ criterion_main!(
     iteration::benches,
     fragmentation::benches,
     observers::benches,
+    pairs::benches,
     resources::benches,
     scheduling::benches,
     world::benches,

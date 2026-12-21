@@ -704,9 +704,9 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         if archetype.flags().contains(ArchetypeFlags::DEAD) {
             return;
         }
-        if D::matches_component_set(&self.fetch_state, &|id| archetype.contains(id))
-            && F::matches_component_set(&self.filter_state, &|id| archetype.contains(id))
-            && self.matches_component_set(&|id| archetype.contains(id))
+        if D::matches_component_set(&self.fetch_state, &|id| archetype.matches_id(id))
+            && F::matches_component_set(&self.filter_state, &|id| archetype.matches_id(id))
+            && self.matches_component_set(&|id| archetype.matches_id(id))
         {
             let archetype_index = archetype.id().index();
             if !self.matched_archetypes.contains(archetype_index) {

@@ -1863,6 +1863,26 @@ impl<'a> EntityCommands<'a> {
         self.queue(entity_command::remove_by_id(component_id))
     }
 
+    /// Inserts `value` as the pair `(R, target)`, replacing the previous value of the pair.
+    ///
+    /// See [`EntityWorldMut::insert_pair`].
+    #[track_caller]
+    pub fn insert_pair<R: Component>(&mut self, target: Entity, value: R) -> &mut Self {
+        self.queue(entity_command::insert_pair(target, value))
+    }
+
+    /// Removes the pair `(R, target)` from the entity if it has it.
+    #[track_caller]
+    pub fn remove_pair<R: Component>(&mut self, target: Entity) -> &mut Self {
+        self.queue(entity_command::remove_pair::<R>(target))
+    }
+
+    /// Removes every pair of `R` from the entity.
+    #[track_caller]
+    pub fn remove_pairs<R: Component>(&mut self) -> &mut Self {
+        self.queue(entity_command::remove_pairs::<R>())
+    }
+
     /// Removes all components associated with the entity.
     #[track_caller]
     pub fn clear(&mut self) -> &mut Self {

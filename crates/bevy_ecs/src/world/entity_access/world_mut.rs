@@ -4,7 +4,10 @@ use crate::{
         Bundle, BundleFromComponents, BundleInserter, BundleRemover, DynamicBundle, InsertMode,
     },
     change_detection::{ComponentTicks, MaybeLocation, MutUntyped, Tick},
-    component::{Component, ComponentId, Components, Mutable, StorageType, LOW_COMPONENT_IDS},
+    component::{
+        assert_target_can_despawn, despawn_target_pairs, Component, ComponentId, Components,
+        Mutable, StorageType, LOW_COMPONENT_IDS,
+    },
     entity::{Entity, EntityCloner, EntityClonerBuilder, EntityLocation, OptIn, OptOut},
     event::{EntityEvent, EventTriggerState},
     observer::IntoEntityObserver,
@@ -294,6 +297,26 @@ impl<'w> EntityWorldMut<'w> {
         self.as_readonly().get()
     }
 
+    /// Gets the value of the pair `(R, target)` on the current entity.
+    /// Returns `None` if the entity does not have the pair.
+    ///
+    /// # Panics
+    ///
+    /// If the entity has been despawned while this `EntityWorldMut` is still alive.
+    #[inline]
+    pub fn get_pair<R: Component>(&self, target: Entity) -> Option<&'_ R> {
+        self.as_readonly().get_pair(target)
+    }
+
+    /// Iterates over the targets and values of the current entity's pairs of `R`.
+    ///
+    /// # Panics
+    ///
+    /// If the entity has been despawned while this `EntityWorldMut` is still alive.
+    pub fn pairs<R: Component>(&self) -> impl Iterator<Item = (Entity, &'_ R)> {
+        self.as_readonly().pairs()
+    }
+
     /// Returns read-only components for the current entity that match the query `Q`.
     ///
     /// # Panics
@@ -526,6 +549,21 @@ impl<'w> EntityWorldMut<'w> {
     #[inline]
     pub fn get_mut<T: Component<Mutability = Mutable>>(&mut self) -> Option<Mut<'_, T>> {
         self.as_mutable().into_mut()
+    }
+
+    /// Gets mutable access to the value of the pair `(R, target)` on the current entity.
+    /// Returns `None` if the entity does not have the pair.
+    ///
+    /// # Panics
+    ///
+    /// If the entity has been despawned while this `EntityWorldMut` is still alive.
+    #[inline]
+    pub fn get_pair_mut<R: Component<Mutability = Mutable>>(
+        &mut self,
+        target: Entity,
+    ) -> Option<Mut<'_, R>> {
+        // SAFETY: &mut self implies exclusive access for duration of returned value
+        unsafe { self.as_unsafe_entity_cell().get_pair_mut(target) }
     }
 
     /// Temporarily removes a [`Component`] `T` from this [`Entity`] and runs the
@@ -1517,6 +1555,64 @@ impl<'w> EntityWorldMut<'w> {
         self
     }
 
+    /// Inserts `value` as the pair `(R, target)`, replacing the previous value of the pair.
+    ///
+    /// This registers `R` and the pair if they are not registered yet. `R`'s hooks run with
+    /// [`HookContext::component_id`](crate::lifecycle::HookContext::component_id) set to the
+    /// pair's id.
+    ///
+    /// # Panics
+    ///
+    /// If the entity has been despawned while this `EntityWorldMut` is still alive, or if
+    /// `target` is not spawned.
+    #[track_caller]
+    pub fn insert_pair<R: Component>(&mut self, target: Entity, value: R) -> &mut Self {
+        let pair = self.world_scope(|world| world.pair_id::<R>(target));
+        OwningPtr::make(value, |ptr| {
+            // SAFETY: pairs of `R` store values of `R`.
+            unsafe { self.insert_by_id(pair, ptr) };
+        });
+        self
+    }
+
+    /// Removes the pair `(R, target)` from the entity if it has it.
+    ///
+    /// # Panics
+    ///
+    /// If the entity has been despawned while this `EntityWorldMut` is still alive.
+    #[track_caller]
+    pub fn remove_pair<R: Component>(&mut self, target: Entity) -> &mut Self {
+        let components = self.world.components();
+        if let Some(pair) = components
+            .valid_component_id::<R>()
+            .and_then(|relationship| components.pair_id(relationship, target))
+        {
+            self.remove_by_id(pair);
+        }
+        self
+    }
+
+    /// Removes every pair of `R` from the entity.
+    ///
+    /// # Panics
+    ///
+    /// If the entity has been despawned while this `EntityWorldMut` is still alive.
+    #[track_caller]
+    pub fn remove_pairs<R: Component>(&mut self) -> &mut Self {
+        let components = self.world.components();
+        let Some(wildcard) = components
+            .valid_component_id::<R>()
+            .and_then(|relationship| components.relationship_wildcard(relationship))
+        else {
+            return self;
+        };
+        let pairs = self.archetype().wildcard_pairs(wildcard).to_vec();
+        if !pairs.is_empty() {
+            self.remove_by_ids(&pairs);
+        }
+        self
+    }
+
     /// Removes a dynamic [`Component`] from the entity if it exists.
     ///
     /// You should prefer to use the typed API [`EntityWorldMut::remove`] where possible.
@@ -1742,6 +1838,9 @@ impl<'w> EntityWorldMut<'w> {
             // If there is no location, we are already despawned
             return;
         };
+        if self.world.components.is_pair_target(self.entity) {
+            assert_target_can_despawn(self.world, self.entity);
+        }
         let archetype = &self.world.archetypes[location.archetype_id];
 
         // SAFETY: Archetype cannot be mutably aliased by DeferredWorld
@@ -1847,6 +1946,14 @@ impl<'w> EntityWorldMut<'w> {
             }
             self.world.archetypes[moved_location.archetype_id]
                 .set_entity_table_row(moved_location.archetype_row, table_row);
+        }
+
+        // Pairs that target the entity are unregistered when the world flushes.
+        if self.world.components.is_pair_target(self.entity) {
+            let target = self.entity;
+            self.world
+                .commands()
+                .queue(move |world: &mut World| despawn_target_pairs(world, target));
         }
 
         // finish

@@ -22,7 +22,7 @@
 use crate::{
     bundle::BundleId,
     component::{
-        ComponentId, Components, DenseComponentMap, ImmutableDenseComponentMap,
+        ComponentId, ComponentKind, Components, DenseComponentMap, ImmutableDenseComponentMap,
         RequiredComponentConstructor, StorageType,
     },
     entity::{Entity, EntityLocation},
@@ -147,6 +147,9 @@ pub(crate) struct ArchetypeAfterBundleInsert {
     inserted: Box<[ComponentId]>,
     /// The number of components added by this bundle, including Required Components.
     added_len: usize,
+    /// The pairs of exclusive relationships that the source archetype has and the target
+    /// archetype does not, because the bundle adds another pair of the same relationship.
+    replaced: Box<[ComponentId]>,
 }
 
 impl ArchetypeAfterBundleInsert {
@@ -162,6 +165,11 @@ impl ArchetypeAfterBundleInsert {
     pub(crate) fn existing(&self) -> &[ComponentId] {
         // SAFETY: `added_len` is always in range `0..=inserted.len()`
         unsafe { self.inserted.get(self.added_len..).unwrap_unchecked() }
+    }
+
+    /// The pairs of exclusive relationships that inserting the bundle removes.
+    pub(crate) fn replaced(&self) -> &[ComponentId] {
+        &self.replaced
     }
 }
 
@@ -248,6 +256,7 @@ impl Edges {
         required_components: impl Into<Box<[RequiredComponentConstructor]>>,
         mut added: Vec<ComponentId>,
         existing: Vec<ComponentId>,
+        replaced: Vec<ComponentId>,
     ) {
         let added_len = added.len();
         // Make sure `extend` doesn't over-reserve, since the conversion to `Box<[_]>` would reallocate to shrink.
@@ -261,6 +270,7 @@ impl Edges {
                 required_components: required_components.into(),
                 added_len,
                 inserted: added.into(),
+                replaced: replaced.into(),
             },
         );
     }
@@ -395,7 +405,30 @@ pub struct Archetype {
     edges: Edges,
     entities: Vec<ArchetypeEntity>,
     components: ImmutableDenseComponentMap<ArchetypeComponentInfo>,
+    /// For each wildcard `(R, *)` and `(*, T)` that the archetype's pairs match, the pairs it
+    /// matches, in the order of [`Archetype::components`].
+    wildcards: ImmutableDenseComponentMap<WildcardPairs>,
     pub(crate) flags: ArchetypeFlags,
+}
+
+/// The pairs of an archetype that match one wildcard.
+struct WildcardPairs {
+    ids: Box<[ComponentId]>,
+    pairs: Box<[ArchetypePair]>,
+}
+
+/// A pair of an [`Archetype`], with what is needed to fetch it without looking it up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchetypePair {
+    /// The pair's id.
+    pub id: ComponentId,
+    /// The pair's relationship.
+    pub relationship: ComponentId,
+    /// The pair's target.
+    pub target: Entity,
+    /// The index of the pair's column in the archetype's [`Table`](crate::storage::Table), or
+    /// `None` if the pair is stored in a sparse set.
+    pub column: Option<u32>,
 }
 
 impl Archetype {
@@ -413,47 +446,76 @@ impl Archetype {
         let (min_sparse, _) = sparse_set_components.size_hint();
         let mut flags = ArchetypeFlags::empty();
         let mut archetype_components = DenseComponentMap::with_capacity(min_table + min_sparse);
-        for (idx, component_id) in table_components.enumerate() {
+        let mut wildcards: Vec<(ComponentId, Vec<ArchetypePair>)> = Vec::new();
+        let table_components = table_components.map(|id| (id, StorageType::Table));
+        let sparse_set_components = sparse_set_components.map(|id| (id, StorageType::SparseSet));
+        let mut next_column = 0;
+        for (component_id, storage_type) in table_components.chain(sparse_set_components) {
             // SAFETY: We are creating an archetype that includes this component so it must exist
             let info = unsafe { components.get_info_unchecked(component_id) };
             info.update_archetype_flags(&mut flags);
             observers.update_archetype_flags(component_id, &mut flags);
-            archetype_components.insert(
-                component_id,
-                ArchetypeComponentInfo {
-                    storage_type: StorageType::Table,
-                },
-            );
+            archetype_components.insert(component_id, ArchetypeComponentInfo { storage_type });
             // NOTE: the `table_components` are sorted AND they were inserted in the `Table` in the same
             // sorted order, so the index of the `Column` in the `Table` is the same as the index of the
             // component in the `table_components` vector
+            let column = (storage_type == StorageType::Table).then(|| {
+                next_column += 1;
+                next_column - 1
+            });
+            if let ComponentKind::Pair {
+                relationship,
+                target,
+            } = info.kind()
+            {
+                let pair = ArchetypePair {
+                    id: component_id,
+                    relationship,
+                    target,
+                    column: column.map(|column| column as u32),
+                };
+                // Registering a pair registers both of its wildcards.
+                let matched = [
+                    components.relationship_wildcard(relationship),
+                    components.target_wildcard(target),
+                ];
+                for wildcard in matched.into_iter().flatten() {
+                    match wildcards.iter_mut().find(|(id, _)| *id == wildcard) {
+                        Some((_, pairs)) => pairs.push(pair),
+                        None => wildcards.push((wildcard, alloc::vec![pair])),
+                    }
+                }
+            }
             component_index
                 .entry(component_id)
                 .or_default()
-                .insert(id, ArchetypeRecord { column: Some(idx) });
+                .insert(id, ArchetypeRecord { column, count: 1 });
         }
 
-        for component_id in sparse_set_components {
-            // SAFETY: We are creating an archetype that includes this component so it must exist
-            let info = unsafe { components.get_info_unchecked(component_id) };
-            info.update_archetype_flags(&mut flags);
-            observers.update_archetype_flags(component_id, &mut flags);
-            archetype_components.insert(
-                component_id,
-                ArchetypeComponentInfo {
-                    storage_type: StorageType::SparseSet,
+        let mut archetype_wildcards = DenseComponentMap::with_capacity(wildcards.len());
+        for (wildcard, pairs) in wildcards {
+            observers.update_archetype_flags(wildcard, &mut flags);
+            component_index.entry(wildcard).or_default().insert(
+                id,
+                ArchetypeRecord {
+                    column: None,
+                    count: pairs.len() as u16,
                 },
             );
-            component_index
-                .entry(component_id)
-                .or_default()
-                .insert(id, ArchetypeRecord { column: None });
+            archetype_wildcards.insert(
+                wildcard,
+                WildcardPairs {
+                    ids: pairs.iter().map(|pair| pair.id).collect(),
+                    pairs: pairs.into_boxed_slice(),
+                },
+            );
         }
         Self {
             id,
             table_id,
             entities: Vec::new(),
             components: archetype_components.into_immutable(),
+            wildcards: archetype_wildcards.into_immutable(),
             edges: Default::default(),
             flags,
         }
@@ -669,9 +731,42 @@ impl Archetype {
     }
 
     /// Checks if the archetype contains a specific component. This runs in `O(1)` time.
+    ///
+    /// This is `false` for wildcards, which are never stored. Use [`Archetype::matches_id`]
+    /// to also match wildcards.
     #[inline]
     pub fn contains(&self, component_id: ComponentId) -> bool {
         self.components.contains(component_id)
+    }
+
+    /// Checks if the archetype contains a component, or a pair that matches the wildcard
+    /// `(R, *)` or `(*, T)`.
+    #[inline]
+    pub fn matches_id(&self, id: ComponentId) -> bool {
+        self.components.contains(id) || self.wildcards.contains(id)
+    }
+
+    /// Returns the pairs of the archetype that match the wildcard `(R, *)` or `(*, T)`, in the
+    /// order of [`Archetype::components`]. Returns an empty slice if no pair matches, or if
+    /// `wildcard` is not a wildcard.
+    #[inline]
+    pub fn wildcard_pairs(&self, wildcard: ComponentId) -> &[ComponentId] {
+        self.wildcards.get(wildcard).map_or(&[], |pairs| &pairs.ids)
+    }
+
+    /// Returns the pairs of the archetype that match the wildcard `(R, *)` or `(*, T)`, like
+    /// [`Archetype::wildcard_pairs`], with their parts and storage.
+    #[inline]
+    pub fn wildcard_pair_records(&self, wildcard: ComponentId) -> &[ArchetypePair] {
+        self.wildcards
+            .get(wildcard)
+            .map_or(&[], |pairs| &pairs.pairs)
+    }
+
+    /// Returns the wildcards that the archetype's pairs match.
+    #[inline]
+    pub fn wildcards(&self) -> &[ComponentId] {
+        self.wildcards.indices()
     }
 
     /// Gets the type of storage where a component in the archetype can be found.
@@ -802,12 +897,22 @@ pub struct Archetypes {
 /// Metadata about how a component is stored in an [`Archetype`].
 pub struct ArchetypeRecord {
     /// Index of the component in the archetype's [`Table`](crate::storage::Table),
-    /// or None if the component is a sparse set component.
+    /// or None if the component is a sparse set component or a wildcard.
     #[expect(
         dead_code,
         reason = "Currently unused, but planned to be used to implement a component index to improve performance of fragmenting relations."
     )]
     pub(crate) column: Option<usize>,
+    /// The number of the archetype's components that the id matches: 1 for a component, and
+    /// the number of matched pairs for a wildcard.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Currently unused, but planned to be used to implement a component index to improve performance of fragmenting relations."
+        )
+    )]
+    pub(crate) count: u16,
 }
 
 impl Archetypes {

@@ -9,7 +9,7 @@ use crate::{
     },
     bundle::{ArchetypeMoveType, Bundle, BundleId, BundleInfo, DynamicBundle, InsertMode},
     change_detection::{MaybeLocation, Tick},
-    component::{Components, StorageType},
+    component::{ComponentId, ComponentKind, Components, StorageType},
     entity::{Entities, Entity, EntityLocation},
     event::GlobalTrigger,
     observer::Observers,
@@ -156,15 +156,15 @@ impl<'w> BundleInserter<'w> {
             // SAFETY: Mutable references do not alias and will be dropped after this block
             let mut deferred_world = world.into_deferred();
 
+            let archetype = archetype.as_ref();
+            let new_archetype = match archetype_move_type {
+                ArchetypeMoveType::SameArchetype => archetype,
+                ArchetypeMoveType::NewArchetypeSameTable { new_archetype }
+                | ArchetypeMoveType::NewArchetypeNewTable { new_archetype, .. } => {
+                    new_archetype.as_ref()
+                }
+            };
             if insert_mode == InsertMode::Replace {
-                let archetype = archetype.as_ref();
-                let new_archetype = match archetype_move_type {
-                    ArchetypeMoveType::SameArchetype => archetype,
-                    ArchetypeMoveType::NewArchetypeSameTable { new_archetype }
-                    | ArchetypeMoveType::NewArchetypeNewTable { new_archetype, .. } => {
-                        new_archetype.as_ref()
-                    }
-                };
                 deferred_world.trigger_on_discard(
                     archetype,
                     Some(new_archetype),
@@ -173,6 +173,39 @@ impl<'w> BundleInserter<'w> {
                     caller,
                     relationship_hook_mode,
                 );
+            }
+            let replaced = archetype_after_insert.replaced();
+            if !replaced.is_empty() {
+                deferred_world.trigger_on_discard(
+                    archetype,
+                    Some(new_archetype),
+                    entity,
+                    &mut &*replaced,
+                    caller,
+                    relationship_hook_mode,
+                );
+                deferred_world.trigger_on_remove(
+                    archetype,
+                    Some(new_archetype),
+                    entity,
+                    &mut &*replaced,
+                    caller,
+                );
+            }
+        }
+
+        let replaced = archetype_after_insert.replaced();
+        if !replaced.is_empty() {
+            // SAFETY: has read+write perms, the world ref is dropped after this block, and the
+            // hooks and observers above have finished.
+            let world = unsafe { world.world_mut() };
+            for &component_id in replaced {
+                world.removed_components.write(component_id, entity);
+                // Moving to the new table drops replaced table components, but replaced sparse
+                // set components must be dropped here.
+                if let Some(sparse_set) = world.storages.sparse_sets.get_mut(component_id) {
+                    sparse_set.remove(entity);
+                }
             }
         }
 
@@ -533,6 +566,35 @@ impl BundleInfo {
             }
         }
 
+        // Adding a pair of an exclusive relationship replaces the entity's other pair of it.
+        let mut replaced = Vec::new();
+        for &component_id in &added {
+            // SAFETY: component_id exists
+            let component_info = unsafe { components.get_info_unchecked(component_id) };
+            let ComponentKind::Pair { relationship, .. } = component_info.kind() else {
+                continue;
+            };
+            if !components.is_exclusive(relationship) {
+                continue;
+            }
+            let wildcard = components
+                .relationship_wildcard(relationship)
+                .expect("registering a pair registers its wildcards");
+            assert!(
+                added.iter().all(|&other| other == component_id
+                    || components.pair_parts(other).map(|(r, _)| r) != Some(relationship)),
+                "a bundle cannot insert two pairs of the exclusive relationship {}",
+                component_info.name()
+            );
+            replaced.extend(
+                current_archetype
+                    .wildcard_pairs(wildcard)
+                    .iter()
+                    .copied()
+                    .filter(|&pair| pair != component_id),
+            );
+        }
+
         for (index, component_id) in self.iter_required_components().enumerate() {
             if !current_archetype.contains(component_id) {
                 added_required_components.push(self.required_component_constructors[index].clone());
@@ -553,6 +615,10 @@ impl BundleInfo {
         if new_table_components.is_empty() && new_sparse_set_components.is_empty() {
             let edges = current_archetype.edges_mut();
             // The archetype does not change when we insert this bundle.
+            debug_assert!(
+                replaced.is_empty(),
+                "a replaced pair is replaced by an added one"
+            );
             edges.cache_archetype_after_bundle_insert(
                 self.id,
                 archetype_id,
@@ -560,6 +626,7 @@ impl BundleInfo {
                 added_required_components,
                 added,
                 existing,
+                replaced,
             );
             (archetype_id, false)
         } else {
@@ -569,12 +636,15 @@ impl BundleInfo {
             // The archetype changes when we insert this bundle. Prepare the new archetype and storages.
             {
                 let current_archetype = &archetypes[archetype_id];
+                let kept = |id: &ComponentId| !replaced.contains(id);
+                // A replaced pair has the storage type of the pair that replaces it, so the
+                // table only stays the same if neither is a table component.
                 table_components = if new_table_components.is_empty() {
                     // If there are no new table components, we can keep using this table.
                     table_id = current_archetype.table_id();
                     current_archetype.table_components().collect()
                 } else {
-                    new_table_components.extend(current_archetype.table_components());
+                    new_table_components.extend(current_archetype.table_components().filter(kept));
                     // Sort to ignore order while hashing.
                     new_table_components.sort_unstable();
                     // SAFETY: all component ids in `new_table_components` exist
@@ -592,7 +662,8 @@ impl BundleInfo {
                 sparse_set_components = if new_sparse_set_components.is_empty() {
                     current_archetype.sparse_set_components().collect()
                 } else {
-                    new_sparse_set_components.extend(current_archetype.sparse_set_components());
+                    new_sparse_set_components
+                        .extend(current_archetype.sparse_set_components().filter(kept));
                     // Sort to ignore order while hashing.
                     new_sparse_set_components.sort_unstable();
                     new_sparse_set_components
@@ -619,6 +690,7 @@ impl BundleInfo {
                     added_required_components,
                     added,
                     existing,
+                    replaced,
                 );
             (new_archetype_id, is_new_created)
         }

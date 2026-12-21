@@ -290,27 +290,13 @@ impl World {
             );
         }
 
-        // Trigger observers watching for specific components.
-        for id in components {
-            if let Some(component_observers) = observers.component_observers().get(id) {
-                for (observer, runner) in component_observers.global_observers() {
-                    // SAFETY: same as above, caller guarantees data validity
-                    unsafe {
-                        (runner)(
-                            world.reborrow(),
-                            *observer,
-                            &context,
-                            event_data.reborrow(),
-                            trigger_data.reborrow(),
-                        );
-                    }
-                }
-
-                if let Some(map) = component_observers
-                    .entity_component_observers()
-                    .get(&entity)
-                {
-                    for (observer, runner) in map {
+        // Trigger observers watching for specific components, and for a pair, the observers
+        // watching for `(R, *)`.
+        for &id in components {
+            let wildcard = world.components().wildcard_of_pair(id);
+            for id in core::iter::once(id).chain(wildcard) {
+                if let Some(component_observers) = observers.component_observers().get(&id) {
+                    for (observer, runner) in component_observers.global_observers() {
                         // SAFETY: same as above, caller guarantees data validity
                         unsafe {
                             (runner)(
@@ -320,6 +306,24 @@ impl World {
                                 event_data.reborrow(),
                                 trigger_data.reborrow(),
                             );
+                        }
+                    }
+
+                    if let Some(map) = component_observers
+                        .entity_component_observers()
+                        .get(&entity)
+                    {
+                        for (observer, runner) in map {
+                            // SAFETY: same as above, caller guarantees data validity
+                            unsafe {
+                                (runner)(
+                                    world.reborrow(),
+                                    *observer,
+                                    &context,
+                                    event_data.reborrow(),
+                                    trigger_data.reborrow(),
+                                );
+                            }
                         }
                     }
                 }
@@ -458,9 +462,10 @@ impl World {
                         {
                             for archetype in by_component.keys() {
                                 let archetype = &mut archetypes.archetypes[archetype.index()];
-                                if archetype.contains(*component) {
+                                if archetype.matches_id(*component) {
                                     let no_longer_observed = archetype
                                         .iter_components()
+                                        .chain(archetype.wildcards().iter().copied())
                                         .all(|id| !cache.component_observers.contains_key(&id));
 
                                     if no_longer_observed {

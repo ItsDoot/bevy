@@ -15,8 +15,8 @@ use indexmap::IndexSet;
 use crate::{
     archetype::ArchetypeFlags,
     component::{
-        Component, ComponentCloneBehavior, ComponentMap, ComponentMutability, QueuedComponents,
-        RequiredComponents, StorageType, LOW_COMPONENT_IDS,
+        Component, ComponentCloneBehavior, ComponentKind, ComponentMap, ComponentMutability,
+        QueuedComponents, RequiredComponents, StorageType, LOW_COMPONENT_IDS,
     },
     entity::{Entity, EntityGeneration, EntityIndex},
     lifecycle::ComponentHooks,
@@ -34,6 +34,9 @@ pub struct ComponentInfo {
     /// The set of components that require this components.
     /// Invariant: components in this set always appear after the components that they require.
     pub(super) required_by: IndexSet<ComponentId, FixedHasher>,
+    pub(super) kind: ComponentKind,
+    /// Unregistered, but kept because a query still holds a delete lock on it.
+    pub(super) dead: bool,
 }
 
 impl ComponentInfo {
@@ -108,7 +111,23 @@ impl ComponentInfo {
             hooks: Default::default(),
             required_components: Default::default(),
             required_by: Default::default(),
+            kind: ComponentKind::Plain,
+            dead: false,
         }
+    }
+
+    /// Returns whether this is a plain component, a relationship pair or a wildcard.
+    #[inline]
+    pub fn kind(&self) -> ComponentKind {
+        self.kind
+    }
+
+    /// Returns `true` if this component was unregistered while a query held a delete lock on
+    /// it. Its info stays available until the lock is released, but nothing stores it and it
+    /// cannot be inserted.
+    #[inline]
+    pub fn is_dead(&self) -> bool {
+        self.dead
     }
 
     /// Update the given flags to include any [`ComponentHook`](crate::component::ComponentHook) registered to self
@@ -462,6 +481,20 @@ impl ComponentDescriptor {
         self.summary_tick
     }
 
+    /// Returns the descriptor of the pair of this relationship with some target.
+    ///
+    /// The pair stores values of the relationship, so it keeps its layout, drop function,
+    /// storage, mutability and clone behavior. It has no [`TypeId`], and is not a
+    /// [`Relationship`](crate::relationship::Relationship) even if the relationship is.
+    pub(super) fn for_pair(&self, name: alloc::string::String) -> Self {
+        Self {
+            name: Cow::<'static, str>::Owned(name).into(),
+            type_id: None,
+            relationship_accessor: None.into(),
+            ..self.clone()
+        }
+    }
+
     fn initialize(&mut self, id: ComponentId, components: &mut Components) {
         self.relationship_accessor.initialize(id, components);
     }
@@ -495,6 +528,10 @@ pub struct Components {
     /// Registered components whose entities have not been spawned yet.
     /// [`World::flush`](crate::world::World::flush) spawns them.
     pub(super) pending_spawns: Vec<ComponentId>,
+    /// Relationship pairs and wildcards, by their parts.
+    pub(super) pairs: super::pair::PairIndex,
+    /// The number of dead components (see [`ComponentInfo::is_dead`]) in `components`.
+    pub(super) dead: usize,
     /// Delete locks held by queries on components that can be unregistered.
     pub(super) delete_locks: bevy_platform::sync::Arc<super::delete_lock::DeleteLocks>,
     // This is kept internal and local to verify that no deadlocks can occur.
@@ -548,6 +585,10 @@ impl Components {
     /// that no component requires `id`, and that nothing stores a value of `id`.
     pub(crate) fn unregister(&mut self, id: ComponentId) -> Option<ComponentInfo> {
         let info = self.components.remove(id)?;
+        if info.dead {
+            self.dead -= 1;
+        }
+        self.pairs.forget_relationship(id);
         debug_assert!(info.required_by.is_empty());
         debug_assert!(info.type_id().is_none());
         for required in info.required_components.all.keys() {
@@ -602,7 +643,7 @@ impl Components {
     /// Returns the number of components registered with this instance.
     #[inline]
     pub fn num_registered(&self) -> usize {
-        self.components.len()
+        self.components.len() - self.dead
     }
 
     /// Returns `true` if there are any components registered with this instance. Otherwise, this returns `false`.
@@ -613,6 +654,8 @@ impl Components {
 
     /// Gets the metadata associated with the given component, if it is registered.
     /// This will return `None` if the id is not registered or is queued.
+    ///
+    /// This also returns the info of a [dead](ComponentInfo::is_dead) component.
     ///
     /// This will return an incorrect result if `id` did not come from the same world as `self`. It may return `None` or a garbage value.
     #[inline]
@@ -719,12 +762,12 @@ impl Components {
     /// Those ids are still correct, but they are not usable in every context yet.
     #[inline]
     pub fn is_id_valid(&self, id: ComponentId) -> bool {
-        self.components.contains(id)
+        self.components.get(id).is_some_and(|info| !info.dead)
     }
 
     /// Marks the entity of every registered component as not spawned yet.
     pub(crate) fn queue_all_spawns(&mut self) {
-        self.pending_spawns = self.components.iter().map(|(id, _)| id).collect();
+        self.pending_spawns = self.iter_registered().map(|(id, _)| id).collect();
     }
 
     /// Takes the registered components whose entities have not been spawned yet.
@@ -840,7 +883,25 @@ impl Components {
 
     /// Gets an iterator over all components fully registered with this instance.
     pub fn iter_registered(&self) -> impl Iterator<Item = (ComponentId, &ComponentInfo)> + '_ {
-        self.components.iter()
+        self.components.iter().filter(|(_, info)| !info.dead)
+    }
+
+    /// Iterates over the [dead](ComponentInfo::is_dead) components.
+    pub(crate) fn iter_dead(&self) -> impl Iterator<Item = ComponentId> + '_ {
+        self.components
+            .iter()
+            .filter(|(_, info)| info.dead)
+            .map(|(id, _)| id)
+    }
+
+    /// Marks `id` as [dead](ComponentInfo::is_dead).
+    pub(crate) fn mark_dead(&mut self, id: ComponentId) {
+        if let Some(info) = self.components.get_mut(id)
+            && !info.dead
+        {
+            info.dead = true;
+            self.dead += 1;
+        }
     }
 
     pub(crate) fn get_relationship_accessor_mut(

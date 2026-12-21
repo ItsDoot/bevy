@@ -13,7 +13,8 @@ use crate::{
     bundle::{Bundle, DynamicBundle},
     change_detection::{MaybeLocation, Tick},
     component::{
-        ComponentId, Components, ComponentsRegistrator, RequiredComponentConstructor, StorageType,
+        ComponentId, ComponentKind, Components, ComponentsRegistrator,
+        RequiredComponentConstructor, StorageType,
     },
     entity::Entity,
     storage::{SparseSetIndex, SparseSets, Storages, Table, TableRow},
@@ -626,11 +627,17 @@ fn initialize_dynamic_bundle(
 ) -> (BundleId, Vec<StorageType>) {
     // Assert component existence
     let storage_types = component_ids.iter().map(|&id| {
-        components.get_info(id).unwrap_or_else(|| {
+        let info = components.get_info(id).filter(|info| !info.is_dead()).unwrap_or_else(|| {
             panic!(
                 "init_dynamic_info called with component id {id:?} which doesn't exist in this world"
             )
-        }).storage_type()
+        });
+        assert!(
+            !matches!(info.kind(), ComponentKind::Wildcard { .. }),
+            "wildcard {} cannot be stored on an entity",
+            info.name()
+        );
+        info.storage_type()
     }).collect();
 
     let id = BundleId(bundle_infos.len());

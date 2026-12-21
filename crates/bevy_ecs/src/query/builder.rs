@@ -168,16 +168,22 @@ impl<'w, D: QueryData, F: QueryFilter> QueryBuilder<'w, D, F> {
     }
 
     /// Adds `&T` to the [`FilteredAccess`] of self.
+    ///
+    /// Reading a pair `(R, T)` is recorded as reading `(R, *)`, the access of every pair of `R`.
     pub fn ref_id(&mut self, id: ComponentId) -> &mut Self {
+        let access_id = self.world().components().access_id(id);
         self.with_id(id);
-        self.access.add_read(id);
+        self.access.add_read(access_id);
         self
     }
 
     /// Adds `&mut T` to the [`FilteredAccess`] of self.
+    ///
+    /// Writing a pair `(R, T)` is recorded as writing `(R, *)`, the access of every pair of `R`.
     pub fn mut_id(&mut self, id: ComponentId) -> &mut Self {
+        let access_id = self.world().components().access_id(id);
         self.with_id(id);
-        self.access.add_write(id);
+        self.access.add_write(access_id);
         self
     }
 

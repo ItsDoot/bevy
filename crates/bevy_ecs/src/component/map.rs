@@ -400,6 +400,12 @@ impl<V> ImmutableDenseComponentMap<V> {
         &self.indices
     }
 
+    /// Returns the value at `index` in dense order.
+    #[inline]
+    pub fn get_dense(&self, index: usize) -> Option<&V> {
+        self.dense.get(index)
+    }
+
     /// Iterates over the values, in dense order.
     #[inline]
     pub fn values(&self) -> impl Iterator<Item = &V> {

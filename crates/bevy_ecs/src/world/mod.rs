@@ -37,10 +37,11 @@ use crate::{
         CheckChangeTicks, ComponentTicks, ComponentTicksMut, MaybeLocation, MutUntyped, Tick,
     },
     component::{
-        Component, ComponentDescriptor, ComponentId, ComponentInfo, ComponentLayout, Components,
-        ComponentsQueuedRegistrator, ComponentsRegistrator, IsComponent, Mutable,
-        RequiredComponents, RequiredComponentsError, COMPONENT_LAYOUT, FIRST_USER_COMPONENT,
-        IS_COMPONENT, NAME,
+        retire_component, Component, ComponentDescriptor, ComponentId, ComponentInfo,
+        ComponentLayout, Components, ComponentsQueuedRegistrator, ComponentsRegistrator,
+        IsComponent, Mutable, OnDespawnComponent, PairOf, RequiredComponents,
+        RequiredComponentsError, Wildcard, COMPONENT_LAYOUT, FIRST_USER_COMPONENT, IS_COMPONENT,
+        NAME, WILDCARD,
     },
     entity::{Entities, Entity, EntityAllocator, EntityNotSpawnedError, SpawnError},
     entity_disabling::DefaultQueryFilters,
@@ -187,6 +188,8 @@ impl World {
         assert_eq!(COMPONENT_LAYOUT, component_layout);
         let name = registrator.register_component::<Name>();
         assert_eq!(NAME, name);
+        let wildcard = registrator.register_component::<Wildcard>();
+        assert_eq!(WILDCARD, wildcard);
 
         // Low ids up to `FIRST_USER_COMPONENT` are reserved for builtins.
         self.entity_allocator
@@ -393,6 +396,7 @@ impl World {
     pub fn register_component_hooks<T: Component>(&mut self) -> &mut ComponentHooks {
         let index = self.register_component::<T>();
         assert!(!self.archetypes.archetypes.iter().any(|a| a.contains(index)), "Components hooks cannot be modified if the component already exists in an archetype, use register_component if {} may already be in use", core::any::type_name::<T>());
+        assert!(self.components.pairs_of_relationship(index).is_empty(), "Components hooks cannot be modified once pairs of the component are registered, because pairs copy the hooks of their relationship: {}", core::any::type_name::<T>());
         // SAFETY: We just created this component
         unsafe { self.components.get_hooks_mut(index).unwrap_unchecked() }
     }
@@ -405,6 +409,7 @@ impl World {
         id: ComponentId,
     ) -> Option<&mut ComponentHooks> {
         assert!(!self.archetypes.archetypes.iter().any(|a| a.contains(id)), "Components hooks cannot be modified if the component already exists in an archetype, use register_component if the component with id {id:?} may already be in use");
+        assert!(self.components.pairs_of_relationship(id).is_empty(), "Components hooks cannot be modified once pairs of the component are registered, because pairs copy the hooks of their relationship: {id:?}");
         self.components.get_hooks_mut(id)
     }
 
@@ -3288,7 +3293,20 @@ impl World {
                     ComponentLayout::of(info),
                     Name::new(alloc::format!("{}", info.name())),
                 );
-                if let Err(error) = self.spawn_at(id.entity(), bundle) {
+                let pair_of = self
+                    .components
+                    .pair_parts(id)
+                    .map(|(relationship, target)| PairOf {
+                        relationship,
+                        target,
+                    });
+                let spawned = match pair_of {
+                    Some(pair_of) => self
+                        .spawn_at(id.entity(), (bundle, OnDespawnComponent::Remove, pair_of))
+                        .map(|_| ()),
+                    None => self.spawn_at(id.entity(), bundle).map(|_| ()),
+                };
+                if let Err(error) = spawned {
                     panic!("could not spawn the entity of component {id:?}: {error}");
                 }
             }
@@ -3303,6 +3321,7 @@ impl World {
     pub fn flush(&mut self) {
         self.flush_components();
         self.flush_commands();
+        self.free_tombstones();
     }
 
     /// Increments the world's current change tick and returns the old value.
@@ -3544,12 +3563,30 @@ impl World {
         // Finish queued registrations so every component id is known, then keep the
         // allocator from giving out any of their indices again.
         self.flush_components();
+        // Tombstones and the pairs retired below keep their indices too, so that their ids are
+        // never given out again.
         let next_fresh = self
             .components
             .iter_registered()
-            .map(|(id, _)| id.entity().index_u32() + 1)
+            .map(|(id, _)| id)
+            .chain(self.components.iter_dead())
+            .map(|id| id.entity().index_u32() + 1)
             .max()
             .unwrap_or(0);
+        // Pairs that target an entity other than a component entity lose their target.
+        let components = &self.components;
+        let lost: Vec<ComponentId> = components
+            .iter_registered()
+            .filter(|(id, _)| {
+                components
+                    .pair_parts(*id)
+                    .is_some_and(|(_, target)| components.id_of(target).is_none())
+            })
+            .map(|(id, _)| id)
+            .collect();
+        for id in lost {
+            retire_component(self, id);
+        }
 
         self.storages.tables.clear();
         self.storages.sparse_sets.clear_entities();

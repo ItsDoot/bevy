@@ -1164,6 +1164,72 @@ impl<'w> UnsafeEntityCell<'w> {
         }
     }
 
+    /// Returns the id of the pair `(R, target)`, if `R` and the pair are registered.
+    #[inline]
+    fn pair_id<R: Component>(self, target: Entity) -> Option<ComponentId> {
+        let components = self.world.components();
+        components.pair_id(components.valid_component_id::<R>()?, target)
+    }
+
+    /// Gets the value of the pair `(R, target)` on the current entity.
+    /// Returns `None` if the entity does not have the pair.
+    ///
+    /// # Safety
+    /// It is the caller's responsibility to ensure that
+    /// - the [`UnsafeEntityCell`] has permission to access the pair
+    /// - no other mutable references to the pair exist at the same time
+    #[inline]
+    pub unsafe fn get_pair<R: Component>(self, target: Entity) -> Option<&'w R> {
+        let pair = self.pair_id::<R>(target)?;
+        // SAFETY:
+        // - the caller ensures access to the pair.
+        // - pairs of `R` store values of `R`.
+        unsafe { Some(self.get_by_id(pair)?.deref::<R>()) }
+    }
+
+    /// Gets mutable access to the value of the pair `(R, target)` on the current entity.
+    /// Returns `None` if the entity does not have the pair.
+    ///
+    /// # Safety
+    /// It is the caller's responsibility to ensure that
+    /// - the [`UnsafeEntityCell`] has permission to access the pair mutably
+    /// - no other references to the pair exist at the same time
+    #[inline]
+    pub unsafe fn get_pair_mut<R: Component<Mutability = Mutable>>(
+        self,
+        target: Entity,
+    ) -> Option<Mut<'w, R>> {
+        let pair = self.pair_id::<R>(target)?;
+        // SAFETY:
+        // - the caller ensures access to the pair.
+        // - pairs of `R` store values of `R`.
+        unsafe { Some(self.get_mut_by_id(pair).ok()?.with_type::<R>()) }
+    }
+
+    /// Iterates over the targets and values of the current entity's pairs of `R`.
+    ///
+    /// # Safety
+    /// It is the caller's responsibility to ensure that
+    /// - the [`UnsafeEntityCell`] has permission to access every pair of `R`
+    /// - no mutable references to them exist at the same time
+    pub unsafe fn pairs<R: Component>(self) -> impl Iterator<Item = (Entity, &'w R)> + use<'w, R> {
+        let components = self.world.components();
+        let wildcard = components
+            .valid_component_id::<R>()
+            .and_then(|relationship| components.relationship_wildcard(relationship));
+        let pairs = wildcard.map_or(&[][..], |wildcard| {
+            self.archetype().wildcard_pairs(wildcard)
+        });
+        pairs.iter().filter_map(move |&pair| {
+            let (_, target) = components.pair_parts(pair)?;
+            // SAFETY:
+            // - the caller ensures access to every pair of `R`.
+            // - pairs of `R` store values of `R`.
+            let value = unsafe { self.get_by_id(pair)?.deref::<R>() };
+            Some((target, value))
+        })
+    }
+
     /// Returns the target entity of the [`Relationship`](crate::relationship::Relationship)
     /// component with the given [`ComponentId`].
     ///

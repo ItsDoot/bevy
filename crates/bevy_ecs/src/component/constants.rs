@@ -41,3 +41,6 @@ pub const IS_COMPONENT: ComponentId = ComponentId::from_low_index(7);
 pub const COMPONENT_LAYOUT: ComponentId = ComponentId::from_low_index(8);
 /// [`ComponentId`] of the [`Name`](crate::name::Name) component.
 pub const NAME: ComponentId = ComponentId::from_low_index(9);
+/// [`ComponentId`] of the [`Wildcard`](crate::component::Wildcard) component, which stands for
+/// any relationship or any target in a pair.
+pub const WILDCARD: ComponentId = ComponentId::from_low_index(10);

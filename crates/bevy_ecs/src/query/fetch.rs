@@ -3737,7 +3737,7 @@ unsafe impl<T: WorldQuery> WorldQuery for Option<T> {
         table_id: TableId,
         table: &'w Table,
     ) {
-        fetch.matches = T::matches_component_set(state, &|id| archetype.contains(id));
+        fetch.matches = T::matches_component_set(state, &|id| archetype.matches_id(id));
         if fetch.matches {
             // SAFETY: The invariants are upheld by the caller.
             unsafe {
@@ -4283,7 +4283,7 @@ macro_rules! impl_anytuple_fetch {
                 let ($($name,)*) = _fetch;
                 let ($($state,)*) = _state;
                 $(
-                    $name.1 = $name::matches_component_set($state, &|id| _archetype.contains(id));
+                    $name.1 = $name::matches_component_set($state, &|id| _archetype.matches_id(id));
                     if $name.1 {
                         // SAFETY: The invariants are upheld by the caller.
                         unsafe { $name::set_archetype(&mut $name.0, $state, _archetype_id, _archetype, _table_id, _table); }

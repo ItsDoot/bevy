@@ -170,6 +170,29 @@ impl<'w> EntityMut<'w> {
         self.as_readonly().get()
     }
 
+    /// Gets the value of the pair `(R, target)` on the current entity.
+    /// Returns `None` if the entity does not have the pair.
+    #[inline]
+    pub fn get_pair<R: Component>(&self, target: Entity) -> Option<&'_ R> {
+        self.as_readonly().get_pair(target)
+    }
+
+    /// Gets mutable access to the value of the pair `(R, target)` on the current entity.
+    /// Returns `None` if the entity does not have the pair.
+    #[inline]
+    pub fn get_pair_mut<R: Component<Mutability = Mutable>>(
+        &mut self,
+        target: Entity,
+    ) -> Option<Mut<'_, R>> {
+        // SAFETY: &mut self implies exclusive access for duration of returned value
+        unsafe { self.cell.get_pair_mut(target) }
+    }
+
+    /// Iterates over the targets and values of the current entity's pairs of `R`.
+    pub fn pairs<R: Component>(&self) -> impl Iterator<Item = (Entity, &'_ R)> {
+        self.as_readonly().pairs()
+    }
+
     /// Returns read-only components for the current entity that match the query `Q`.
     ///
     /// # Panics

@@ -803,6 +803,15 @@ impl EntityAllocator {
         self.inner.alloc_component_id()
     }
 
+    /// Allocates an [`Entity`] for a new relationship pair or wildcard id.
+    ///
+    /// Unlike [`alloc_component_id`](Self::alloc_component_id), this never takes an index in
+    /// the low range: a relationship with many targets would use the range up.
+    #[inline]
+    pub(crate) fn alloc_pair_id(&self) -> Entity {
+        self.inner.alloc()
+    }
+
     /// Marks every low index below `index` as allocated, so that
     /// [`alloc_component_id`](Self::alloc_component_id) does not give them out.
     pub(crate) fn reserve_low_until(&mut self, index: u32) {

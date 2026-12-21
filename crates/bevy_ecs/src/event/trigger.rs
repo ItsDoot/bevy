@@ -504,31 +504,13 @@ impl<'a> EntityComponentsTrigger<'a> {
             );
         }
 
-        // Trigger observers watching for a specific component
-        for id in self.components {
-            if let Some(component_observers) = observers.component_observers().get(id) {
-                for (observer, runner) in component_observers.global_observers() {
-                    // SAFETY:
-                    // - `observers` come from `world` and match the `event` type, enforced by the call to `trigger_internal`
-                    // - the passed in event pointer is an `Event`, enforced by the call to `trigger_internal`
-                    // - `trigger` is a matching trigger type, enforced by the call to `trigger_internal`
-                    // - `trigger_context`'s event_key matches `E`, enforced by the call to `trigger_internal`
-                    unsafe {
-                        (runner)(
-                            world.reborrow(),
-                            *observer,
-                            trigger_context,
-                            event.reborrow(),
-                            self.into(),
-                        );
-                    }
-                }
-
-                if let Some(map) = component_observers
-                    .entity_component_observers()
-                    .get(&entity)
-                {
-                    for (observer, runner) in map {
+        // Trigger observers watching for a specific component, and for a pair, the observers
+        // watching for `(R, *)`
+        for &id in self.components {
+            let wildcard = world.components().wildcard_of_pair(id);
+            for id in core::iter::once(id).chain(wildcard) {
+                if let Some(component_observers) = observers.component_observers().get(&id) {
+                    for (observer, runner) in component_observers.global_observers() {
                         // SAFETY:
                         // - `observers` come from `world` and match the `event` type, enforced by the call to `trigger_internal`
                         // - the passed in event pointer is an `Event`, enforced by the call to `trigger_internal`
@@ -542,6 +524,28 @@ impl<'a> EntityComponentsTrigger<'a> {
                                 event.reborrow(),
                                 self.into(),
                             );
+                        }
+                    }
+
+                    if let Some(map) = component_observers
+                        .entity_component_observers()
+                        .get(&entity)
+                    {
+                        for (observer, runner) in map {
+                            // SAFETY:
+                            // - `observers` come from `world` and match the `event` type, enforced by the call to `trigger_internal`
+                            // - the passed in event pointer is an `Event`, enforced by the call to `trigger_internal`
+                            // - `trigger` is a matching trigger type, enforced by the call to `trigger_internal`
+                            // - `trigger_context`'s event_key matches `E`, enforced by the call to `trigger_internal`
+                            unsafe {
+                                (runner)(
+                                    world.reborrow(),
+                                    *observer,
+                                    trigger_context,
+                                    event.reborrow(),
+                                    self.into(),
+                                );
+                            }
                         }
                     }
                 }

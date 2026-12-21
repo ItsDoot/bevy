@@ -505,7 +505,7 @@ macro_rules! impl_or_query_filter {
                 let ($($filter,)*) = fetch;
                 let ($($state,)*) = &state;
                 $(
-                    $filter.matches = $filter::matches_component_set($state, &|id| archetype.contains(id));
+                    $filter.matches = $filter::matches_component_set($state, &|id| archetype.matches_id(id));
                     if $filter.matches {
                         // SAFETY: The invariants are upheld by the caller.
                        unsafe { $filter::set_archetype(&mut $filter.fetch, $state, archetype_id, archetype, table_id, table); }

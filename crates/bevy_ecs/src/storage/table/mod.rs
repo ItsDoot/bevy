@@ -384,6 +384,23 @@ impl Table {
         self.columns.get(component_id)
     }
 
+    /// Fetches the [`Column`] at `index`, which stores `component_id`, in the order of the table's sorted components.
+    ///
+    /// An archetype's table components are sorted the same way, so the index of a component
+    /// among them is the index of its column.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there is no column at `index`. In debug builds, also panics if that column
+    /// does not store `component_id`.
+    #[inline]
+    pub(crate) fn column_at(&self, index: usize, component_id: ComponentId) -> &Column {
+        debug_assert_eq!(self.columns.indices().get(index), Some(&component_id));
+        self.columns
+            .get_dense(index)
+            .expect("the archetype's table has the column")
+    }
+
     /// Fetches a mutable reference to the [`Column`] for a given [`Component`] within the
     /// table.
     ///

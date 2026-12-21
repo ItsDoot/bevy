@@ -6,16 +6,20 @@ mod delete_lock;
 mod entity;
 mod info;
 mod map;
+mod pair;
 mod register;
 mod required;
 
 pub use clone::*;
 pub use constants::*;
 pub(crate) use delete_lock::DeleteLock;
+pub(crate) use entity::retire_component;
 pub use entity::{ComponentDefinition, ComponentLayout, IsComponent, OnDespawnComponent};
 pub use info::*;
 pub use map::ComponentMap;
 pub(crate) use map::{DenseComponentMap, ImmutableDenseComponentMap};
+pub(crate) use pair::{assert_target_can_despawn, despawn_target_pairs};
+pub use pair::{ComponentKind, Exclusive, OnDespawnTarget, PairOf, Wildcard};
 pub use register::*;
 pub use required::*;
 
